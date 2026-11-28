@@ -4,17 +4,26 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Klein Local</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=Outfit:wght@400;500;600;700&family=Instrument+Sans:ital,wght@0,400;0,500;1,400&display=swap"
-      rel="stylesheet"
-    />
-    <link rel="stylesheet" href="/styles.css" />
     <link rel="stylesheet" href="/canvas.css" />
+    <link rel="stylesheet" href="/styles.css" />
   </head>
   <body>
     <main class="stage" id="stage">
+      <div class="canvas-plate" role="status" aria-live="polite" aria-label="Application status">
+        <div class="canvas-status-main">
+          <span id="app-status-led" class="canvas-plate-led checking"></span>
+          <span>KLEIN / <strong id="app-status-label">CHECKING</strong></span>
+        </div>
+        <span id="app-status-detail" class="canvas-status-detail">Starting local services…</span>
+        <div class="canvas-status-stat">
+          <span>QUEUE</span>
+          <strong id="app-queue-count">0</strong>
+        </div>
+        <div class="canvas-status-stat">
+          <span>ERRORS</span>
+          <strong id="app-error-count">0</strong>
+        </div>
+      </div>
       <div id="canvas-root"></div>
     </main>
 
@@ -22,8 +31,13 @@
       <div class="board-frost edge-frost" aria-hidden="true"></div>
       <div class="edge-track" id="board-track">
         <div class="edge-content" id="board-content">
+      <header class="kai-titlebar">
+        <span>KLEIN / IMAGE LAB</span>
+        <span class="kai-titlebar-detail"><i></i> LOCAL</span>
+      </header>
       <div class="describe-stack" id="describe-stack">
         <section class="describe" id="describe-subject" data-part="subject" data-state="idle">
+          <span class="module-label">SUBJECT / INPUT</span>
           <div class="describe-fill" aria-hidden="true"></div>
           <div class="describe-meals" hidden></div>
           <p class="describe-status">describing…</p>
@@ -38,6 +52,7 @@
           ></div>
         </section>
         <section class="describe" id="describe-style" data-part="style" data-state="idle">
+          <span class="module-label">STYLE / MATERIAL</span>
           <div class="describe-fill" aria-hidden="true"></div>
           <div class="describe-meals" hidden></div>
           <p class="describe-status">describing…</p>
@@ -59,6 +74,7 @@
       </div>
 
       <section class="strip">
+        <div class="strip-heading">PROCESS / IMAGE <span>MODULE 04</span></div>
         <div class="ratio-control">
           <label for="image-ratio">Image ratio</label>
           <select id="image-ratio" disabled></select>
@@ -89,6 +105,38 @@
 
     <div id="sampler-menu" class="sampler-menu" hidden></div>
     <div id="image-menu" class="image-menu" hidden></div>
+    <nav id="image-action-dock" class="image-action-dock" aria-label="Selected image actions" hidden>
+      <div id="image-action-list" class="image-action-list"></div>
+    </nav>
+    <dialog id="custom-action-dialog" class="custom-action-dialog" aria-labelledby="custom-action-title">
+      <form id="custom-action-form">
+        <header>
+          <h2 id="custom-action-title">Add custom action</h2>
+          <p>A local 128 × 128 thumbnail is generated when you save.</p>
+        </header>
+        <label>
+          Name
+          <input id="custom-action-name" name="name" type="text" maxlength="32" required placeholder="Dream sequence" />
+        </label>
+        <label>
+          Action
+          <select id="custom-action-type" name="type" required>
+            <option value="change-style">Change style</option>
+            <option value="change-subject">Change subject</option>
+            <option value="custom-prompt">Custom prompt</option>
+          </select>
+        </label>
+        <label>
+          Prompt
+          <textarea id="custom-action-prompt" name="prompt" rows="4" maxlength="1000" required placeholder="Turn the style into a loose ink wash…"></textarea>
+        </label>
+        <p id="custom-action-status" class="custom-action-status" role="status"></p>
+        <div class="custom-action-dialog-actions">
+          <button type="button" value="cancel">Cancel</button>
+          <button type="submit" value="save">Save &amp; generate icon</button>
+        </div>
+      </form>
+    </dialog>
     <dialog id="enlarge-dialog" class="enlarge-dialog" aria-labelledby="enlarge-prompt-label">
       <form method="dialog">
         <label id="enlarge-prompt-label" for="enlarge-prompt">Enlarge prompt</label>

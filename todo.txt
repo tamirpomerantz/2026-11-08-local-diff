@@ -1,8 +1,3 @@
+1 - instaed of drawthing cli move to a bundle using draw-things-community and make a standalone app
 3 - shift the original promt a bit - find similar words to describe the same thing
 8 - random noun dictonary
-
-[DONE] task: upscale configuration updated:
-- Lanczos upscale keeping original proportions with 1024px longer side
-- draw-things-cli generate with flux_2_klein_4b_q8p.ckpt, strength 1, and fine detail reconstruction prompt
-- Displayed as 2x enlarged image on canvas and retains original content/style metadata in manifest.json
-

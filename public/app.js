@@ -250,9 +250,22 @@ const generateBtn = document.querySelector("#generate-btn");
 const statusEl = document.querySelector("#status");
 const errorEl = document.querySelector("#error");
 const statusPill = document.querySelector("#status-pill");
+const appStatusLed = document.querySelector("#app-status-led");
+const appStatusLabel = document.querySelector("#app-status-label");
+const appStatusDetail = document.querySelector("#app-status-detail");
+const appQueueCount = document.querySelector("#app-queue-count");
+const appErrorCount = document.querySelector("#app-error-count");
 const ratioSelect = document.querySelector("#image-ratio");
 const stripPlayEl = document.querySelector("#strip-play");
 const imageMenuEl = document.querySelector("#image-menu");
+const imageActionDock = document.querySelector("#image-action-dock");
+const imageActionList = document.querySelector("#image-action-list");
+const customActionDialog = document.querySelector("#custom-action-dialog");
+const customActionForm = document.querySelector("#custom-action-form");
+const customActionName = document.querySelector("#custom-action-name");
+const customActionType = document.querySelector("#custom-action-type");
+const customActionPrompt = document.querySelector("#custom-action-prompt");
+const customActionStatus = document.querySelector("#custom-action-status");
 const promptEditEl = document.querySelector("#prompt-edit");
 const promptEditForm = document.querySelector("#prompt-edit-form");
 const promptEditInput = document.querySelector("#prompt-edit-input");
@@ -300,6 +313,19 @@ let config = {
 };
 let images = [];
 let selected = null;
+let actionDockTarget = null;
+const BUILTIN_IMAGE_ACTIONS = [
+  { id: "enlarge", label: "Enlarge", icon: "/action-icons/enlarge.png", iconReady: false, fallbackIcon: "maximize-2", custom: false },
+  { id: "closeup", label: "Close up", icon: "/action-icons/closeup.png", iconReady: false, fallbackIcon: "zoom-in", custom: false },
+  { id: "prompt", label: "Prompt", icon: "/action-icons/prompt.png", iconReady: false, fallbackIcon: "pencil", custom: false },
+  { id: "twin", label: "Twin image", icon: "/action-icons/twin.png", iconReady: false, fallbackIcon: "images", custom: false },
+  { id: "shuffle", label: "Shuffle", icon: "/action-icons/shuffle.png", iconReady: false, fallbackIcon: "shuffle", custom: false },
+];
+const ACTION_FALLBACK_BY_ID = Object.fromEntries(
+  BUILTIN_IMAGE_ACTIONS.map((action) => [action.id, action.fallbackIcon]),
+);
+let imageActions = { builtins: BUILTIN_IMAGE_ACTIONS, custom: [] };
+let actionIconPoll = 0;
 let busy = false;
 const describing = { subject: false, style: false };
 const describeGen = { subject: 0, style: 0 };
@@ -330,12 +356,33 @@ const IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/jpg", "image/webp
 function showError(message) {
   errorEl.hidden = !message;
   errorEl.textContent = message || "";
+  syncAppStatus();
 }
 
 function setPill(text, kind) {
   statusPill.dataset.label = text;
   statusPill.setAttribute("aria-label", text);
   statusPill.className = `live-dot ${kind ?? ""}`.trim();
+  syncAppStatus();
+}
+
+function syncAppStatus() {
+  const error = errorEl.textContent.trim();
+  const kind = error ? "bad" : statusPill.classList.contains("busy") ? "busy" : statusPill.classList.contains("ok") ? "ok" : "checking";
+  const label = error ? "ERROR" : kind === "busy" ? "WORKING" : kind === "ok" ? "READY" : "CHECKING";
+  appStatusLed.className = `canvas-plate-led ${kind}`;
+  appStatusLabel.textContent = label;
+  appStatusDetail.textContent = error || statusEl.textContent.trim() || (kind === "ok" ? "Local services online" : "Starting local services…");
+  appErrorCount.textContent = error ? "1" : "0";
+  appErrorCount.parentElement.classList.toggle("has-error", Boolean(error));
+}
+
+new MutationObserver(syncAppStatus).observe(statusEl, { childList: true, characterData: true, subtree: true });
+
+function syncAppQueue() {
+  const count = generateQueue.filter((job) => !job.cancelled).length;
+  appQueueCount.textContent = String(count);
+  appQueueCount.parentElement.classList.toggle("is-active", count > 0);
 }
 
 function applyModels(payload) {
@@ -665,6 +712,7 @@ function enqueuePreparedJob(job) {
   job.queued = true;
   queueTotal += 1;
   generateQueue.push(job);
+  syncAppQueue();
   startQueuedJobs();
 }
 
@@ -680,7 +728,7 @@ function abortGeneratingSlot(job, message) {
   statusEl.textContent = "";
 }
 
-async function rewriteCanvasPrompt(image, nodeId, { action, pending }) {
+async function rewriteCanvasPrompt(image, nodeId, { action, pending, change = "" }) {
   const { job, known } = reviseJobFor(image, nodeId);
   if (!known?.filename && !known?.url) return;
   job.subject = known.subject ?? "";
@@ -690,6 +738,7 @@ async function rewriteCanvasPrompt(image, nodeId, { action, pending }) {
     filename: known.filename,
     subject: job.subject,
     style: job.style,
+    change,
   };
   showError("");
   statusEl.textContent = pending;
@@ -797,6 +846,7 @@ function enlargeCanvasImage(image, nodeId, enlargePrompt) {
   job.queued = true;
   queueTotal += 1;
   generateQueue.push(job);
+  syncAppQueue();
   kleinLog("app", "enlarge-start", { id: job.id, image: job.image, beside: job.beside });
   window.dispatchEvent(
     new CustomEvent("klein:generate-start", {
@@ -866,6 +916,35 @@ function appendEnlargeMenu(button, { image, nodeId, x, y }) {
   imageMenuEl.append(button, child);
 }
 
+function appendDescriptionStatus(image) {
+  const known = images.find((item) => item.filename === image?.filename) ?? image;
+  const parts = descriptionOf(known);
+  const sep = document.createElement("div");
+  sep.className = "image-menu-sep";
+  imageMenuEl.append(sep);
+
+  for (const [label, value] of [
+    ["Description", parts.subject],
+    ["Style", parts.style],
+  ]) {
+    const present = Boolean(value);
+    const meta = document.createElement("div");
+    meta.className = "image-menu-meta";
+    meta.dataset.state = present ? "present" : "missing";
+    meta.setAttribute("role", "note");
+    meta.title = present ? value : `${label} is missing`;
+    const state = document.createElement("span");
+    state.className = "image-menu-meta-state";
+    state.textContent = present ? "Yes" : "No";
+    meta.append(
+      lucideIcon(present ? "circle-check" : "circle-x"),
+      document.createTextNode(label),
+      state,
+    );
+    imageMenuEl.append(meta);
+  }
+}
+
 function openImageMenu(detail) {
   const multi = detail?.mode === "multi" && Array.isArray(detail.nodeIds) && detail.nodeIds.length > 1;
   const image = detail?.image;
@@ -881,43 +960,17 @@ function openImageMenu(detail) {
     : [
         { id: "copy", label: "Copy", icon: "copy" },
         { id: "download", label: "Download", icon: "download" },
-        { id: "enlarge", label: "Enlarge", icon: "maximize-2" },
-        { id: "closeup", label: "Close up", icon: "zoom-in" },
-        { id: "prompt", label: "Prompt", icon: "pencil" },
-        { id: "twin", label: "Twin image", icon: "images" },
-        { id: "shuffle", label: "Shuffle", icon: "shuffle" },
       ];
   for (const action of actions) {
     const button = document.createElement("button");
     button.type = "button";
     button.append(lucideIcon(action.icon), document.createTextNode(action.label));
-    if (action.id === "enlarge") {
-      appendEnlargeMenu(button, detail);
-      continue;
-    }
     button.addEventListener("click", async (event) => {
       event.stopPropagation();
       closeImageMenu();
       try {
         if (action.id === "copy") await copyCanvasImage(image);
         else if (action.id === "download") downloadCanvasImage(image);
-        else if (action.id === "closeup") {
-          await rewriteCanvasPrompt(image, detail.nodeId, {
-            action: "closeup",
-            pending: "Framing a close up…",
-          });
-        } else if (action.id === "prompt") openPromptEdit(detail);
-        else if (action.id === "twin") {
-          await rewriteCanvasPrompt(image, detail.nodeId, {
-            action: "twin",
-            pending: "Writing a twin prompt…",
-          });
-        } else if (action.id === "shuffle") {
-          await rewriteCanvasPrompt(image, detail.nodeId, {
-            action: "shuffle",
-            pending: "Shuffling prompt…",
-          });
-        }
         else if (action.id === "grid") {
           window.dispatchEvent(
             new CustomEvent("klein:selection-grid", { detail: { nodeIds: detail.nodeIds } }),
@@ -934,6 +987,7 @@ function openImageMenu(detail) {
     imageMenuEl.append(button);
   }
   if (!multi) {
+    appendDescriptionStatus(image);
     const sampler = samplerById(image.sampler);
     if (sampler) {
       const sep = document.createElement("div");
@@ -951,6 +1005,170 @@ function openImageMenu(detail) {
   paintIcons(imageMenuEl);
   boardPeek?.latch();
 }
+
+function customActionChange(action) {
+  if (action.type === "change-style") {
+    return `Change only the style. Preserve the exact subject, identity, pose, composition, and scene. New style direction: ${action.prompt}`;
+  }
+  if (action.type === "change-subject") {
+    return `Change only the subject. Preserve the exact medium, palette, lighting, mood, and overall style. New subject direction: ${action.prompt}`;
+  }
+  return action.prompt;
+}
+
+async function runImageAction(action) {
+  const target = actionDockTarget;
+  if (!target?.image) return;
+  const detail = { image: target.image, nodeId: target.nodeId };
+  if (action.custom) {
+    await rewriteCanvasPrompt(target.image, target.nodeId, {
+      action: "revise",
+      change: customActionChange(action),
+      pending: `Applying ${action.label}…`,
+    });
+    return;
+  }
+  if (action.id === "enlarge") enlargeCanvasImage(target.image, target.nodeId);
+  else if (action.id === "closeup") {
+    await rewriteCanvasPrompt(target.image, target.nodeId, {
+      action: "closeup",
+      pending: "Framing a close up…",
+    });
+  } else if (action.id === "prompt") openPromptEdit(detail);
+  else if (action.id === "twin") {
+    await rewriteCanvasPrompt(target.image, target.nodeId, {
+      action: "twin",
+      pending: "Writing a twin prompt…",
+    });
+  } else if (action.id === "shuffle") {
+    await rewriteCanvasPrompt(target.image, target.nodeId, {
+      action: "shuffle",
+      pending: "Shuffling prompt…",
+    });
+  }
+}
+
+function actionDockButton(action) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "image-action";
+  button.title = action.label;
+  const art = document.createElement("span");
+  art.className = "image-action-art";
+  const image = document.createElement("img");
+  image.alt = "";
+  image.width = 128;
+  image.height = 128;
+  image.draggable = false;
+  if (action.custom || action.iconReady) image.src = `${action.icon}?v=${Date.now()}`;
+  const fallback = lucideIcon(
+    action.custom ? "wand-sparkles" : ACTION_FALLBACK_BY_ID[action.id] || "image",
+  );
+  fallback.className = "image-action-fallback";
+  image.addEventListener("load", () => art.classList.add("has-image"));
+  image.addEventListener("error", () => art.classList.remove("has-image"));
+  art.append(image, fallback);
+  const label = document.createElement("span");
+  label.className = "image-action-label";
+  label.textContent = action.label;
+  button.append(art, label);
+  button.addEventListener("click", async () => {
+    button.disabled = true;
+    try {
+      await runImageAction(action);
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      button.disabled = false;
+    }
+  });
+  return button;
+}
+
+function renderImageActionDock() {
+  imageActionDock.hidden = !actionDockTarget?.image;
+  imageActionList.replaceChildren();
+  if (imageActionDock.hidden) return;
+  for (const action of [...imageActions.builtins, ...imageActions.custom]) {
+    imageActionList.append(actionDockButton(action));
+  }
+  const add = document.createElement("button");
+  add.type = "button";
+  add.className = "image-action image-action-add";
+  add.title = "Add custom action";
+  const art = document.createElement("span");
+  art.className = "image-action-art";
+  art.append(lucideIcon("plus"));
+  const label = document.createElement("span");
+  label.className = "image-action-label";
+  label.textContent = "Add action";
+  add.append(art, label);
+  add.addEventListener("click", () => {
+    customActionForm.reset();
+    customActionStatus.textContent = "";
+    customActionDialog.showModal();
+    requestAnimationFrame(() => customActionName.focus());
+  });
+  imageActionList.append(add);
+  paintIcons(imageActionDock);
+}
+
+async function loadImageActions({ silent = false } = {}) {
+  try {
+    const response = await fetch("/api/image-actions");
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || "Could not load image actions.");
+    imageActions = {
+      builtins: Array.isArray(payload.builtins)
+        ? payload.builtins.map((action) => ({
+            ...action,
+            fallbackIcon: ACTION_FALLBACK_BY_ID[action.id],
+          }))
+        : BUILTIN_IMAGE_ACTIONS,
+      custom: Array.isArray(payload.custom) ? payload.custom : [],
+    };
+    renderImageActionDock();
+    clearTimeout(actionIconPoll);
+    if (imageActions.builtins.some((action) => !action.iconReady)) {
+      actionIconPoll = window.setTimeout(() => loadImageActions({ silent: true }), 4000);
+    }
+  } catch (error) {
+    if (!silent) throw error;
+    clearTimeout(actionIconPoll);
+    actionIconPoll = window.setTimeout(() => loadImageActions({ silent: true }), 4000);
+  }
+}
+
+customActionDialog.querySelector('[value="cancel"]').addEventListener("click", () => {
+  customActionDialog.close();
+});
+
+customActionForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = customActionForm.querySelector('[type="submit"]');
+  submit.disabled = true;
+  customActionStatus.textContent = "Generating 128 × 128 thumbnail with the local model…";
+  try {
+    const response = await fetch("/api/image-actions", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        label: customActionName.value,
+        type: customActionType.value,
+        prompt: customActionPrompt.value,
+      }),
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error || "Could not save custom action.");
+    imageActions.custom.push(payload.action);
+    customActionDialog.close();
+    renderImageActionDock();
+  } catch (error) {
+    customActionStatus.textContent = error.message;
+  } finally {
+    submit.disabled = false;
+  }
+});
 
 function placeOnScreen(el, x, y, margin = 8) {
   el.style.maxHeight = "none";
@@ -1619,6 +1837,7 @@ function cancelGenerateJob(rawId) {
     activeGenerate.controller.abort();
   }
   if (wasQueued) queueTotal = Math.max(0, queueTotal - 1);
+  syncAppQueue();
   kleinLog("app", "generate-cancel", { id: jobId });
 }
 
@@ -1757,6 +1976,7 @@ function finishQueueIfIdle() {
   if (inflightJobs > 0) return;
   if (generateQueue.some((job) => !job.cancelled)) return;
   generateQueue = [];
+  syncAppQueue();
   queueRunning = false;
   const failed = queueFailed;
   const generatedCount = Math.max(0, queueTotal - failed);
@@ -1810,6 +2030,7 @@ function startQueuedJobs() {
         if (job.started || job.cancelled) {
           generateQueue = generateQueue.filter((item) => item.id !== job.id);
         }
+        syncAppQueue();
         startQueuedJobs();
       });
   }
@@ -1846,6 +2067,7 @@ function generateBoard() {
   job.queued = true;
   queueTotal += 1;
   generateQueue.push(job);
+  syncAppQueue();
   kleinLog("app", "generate-start", { id: job.id, aspect: job.aspect, queued: generateQueue.length });
   window.dispatchEvent(
     new CustomEvent("klein:generate-start", {
@@ -2029,7 +2251,11 @@ window.addEventListener("resize", () => {
 
 window.addEventListener("klein:select", (event) => {
   const image = event.detail?.image;
+  actionDockTarget = image
+    ? { image, nodeId: event.detail?.nodeId || image.filename }
+    : null;
   if (image) selectImage(image);
+  renderImageActionDock();
 });
 
 window.addEventListener("klein:error", (event) => {
@@ -2234,6 +2460,7 @@ ratioSelect.addEventListener("change", () => setSlotAspect(slots[0], ratioSelect
 addSlot("1:1");
 renderDescribe();
 await checkHealth();
+loadImageActions().catch((error) => showError(error.message));
 await loadImages().catch((error) => showError(error.message));
 watchLibrary();
 watchModels();

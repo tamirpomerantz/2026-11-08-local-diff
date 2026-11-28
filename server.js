@@ -17,6 +17,8 @@ const GENERATED_DIR = path.join(__dirname, "generated");
 const PREVIEW_DIR = path.join(GENERATED_DIR, ".preview");
 const MANIFEST_PATH = path.join(GENERATED_DIR, "manifest.json");
 const CANVAS_PATH = path.join(GENERATED_DIR, "canvas.json");
+const CUSTOM_ACTIONS_PATH = path.join(GENERATED_DIR, "custom-actions.json");
+const ACTION_ICONS_DIR = path.join(GENERATED_DIR, "action-icons");
 const DEBUG_LOG_PATH = path.join(__dirname, "klein-debug.log");
 const PUBLIC_DIR = path.join(__dirname, "public");
 const PYTHON = path.join(__dirname, ".venv", "bin", "python3.13");
@@ -165,6 +167,14 @@ const SAMPLERS = [
   { id: 18, name: "UniPC AYS", hint: "Versatile quality at 2–4 steps" },
 ];
 const DEFAULT_SAMPLER = 16;
+const CUSTOM_ACTION_TYPES = new Set(["change-style", "change-subject", "custom-prompt"]);
+const BUILTIN_IMAGE_ACTIONS = [
+  { id: "enlarge", label: "Enlarge", iconPrompt: "an image expanding beyond a smaller frame, crisp resize arrows" },
+  { id: "closeup", label: "Close up", iconPrompt: "a magnifying glass framing a tightly cropped face" },
+  { id: "prompt", label: "Prompt", iconPrompt: "a graphite pencil editing a short image prompt" },
+  { id: "twin", label: "Twin image", iconPrompt: "two matching picture frames side by side like twins" },
+  { id: "shuffle", label: "Shuffle", iconPrompt: "two crossing shuffle arrows transforming one picture into another" },
+];
 
 function findSampler(id) {
   if (id === "random") {
@@ -179,6 +189,7 @@ await loadEnvFile(path.join(__dirname, ".env"));
 const app = express();
 app.use(express.json({ limit: "20mb" }));
 app.use("/generated", express.static(GENERATED_DIR));
+app.use("/action-icons", express.static(ACTION_ICONS_DIR));
 app.use(
   "/preview",
   express.static(PREVIEW_DIR, {
@@ -496,7 +507,11 @@ async function generateEnlargePrompt({ subject, style } = {}) {
 
 async function resolveEnlargeDescription(job) {
   const sourceBase = path.basename(job.initPath);
-  const { subject, style } = await rememberedDescription(sourceBase);
+  const suppliedSubject = String(job.subject ?? "").trim();
+  const suppliedStyle = String(job.style ?? "").trim();
+  const stored = await rememberedDescription(sourceBase);
+  const subject = suppliedSubject || stored.subject;
+  const style = suppliedStyle || stored.style;
   if (subject && style) return { subject, style };
 
   job.send?.({ type: "status", message: `Describing image with fal (${FAL_DESCRIBE_MODEL})…` });
@@ -672,6 +687,7 @@ function safeBasename(name) {
 async function ensureDirs() {
   await fs.mkdir(GENERATED_DIR, { recursive: true });
   await fs.mkdir(PREVIEW_DIR, { recursive: true });
+  await fs.mkdir(ACTION_ICONS_DIR, { recursive: true });
 }
 
 function imageMetadata(entry) {
@@ -1040,6 +1056,48 @@ async function readCanvas() {
 
 async function writeCanvas(data) {
   await fs.writeFile(CANVAS_PATH, JSON.stringify(data, null, 2));
+}
+
+function customActionResponse(action) {
+  return {
+    id: String(action.id),
+    label: String(action.label),
+    type: String(action.type),
+    prompt: String(action.prompt),
+    icon: `/action-icons/${encodeURIComponent(String(action.id))}.png`,
+    custom: true,
+    createdAt: action.createdAt || null,
+  };
+}
+
+async function readCustomActions() {
+  try {
+    const parsed = JSON.parse(await fs.readFile(CUSTOM_ACTIONS_PATH, "utf8"));
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((action) => action?.id && action?.label && CUSTOM_ACTION_TYPES.has(action?.type))
+      .map(customActionResponse);
+  } catch (error) {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  }
+}
+
+async function writeCustomActions(actions) {
+  const temporary = path.join(GENERATED_DIR, `.custom-actions-${randomUUID()}.tmp`);
+  try {
+    const stored = actions.map(({ id, label, type, prompt, createdAt }) => ({
+      id,
+      label,
+      type,
+      prompt,
+      createdAt,
+    }));
+    await fs.writeFile(temporary, JSON.stringify(stored, null, 2) + "\n");
+    await fs.rename(temporary, CUSTOM_ACTIONS_PATH);
+  } finally {
+    await fs.unlink(temporary).catch(() => {});
+  }
 }
 
 function timestamp() {
@@ -1572,9 +1630,7 @@ async function runKleinGenerate(job) {
   let enlargeStyle = "";
   let enlargeSubject = "";
   if (initPath) {
-    const description = job.enlargeDescription ?? (job.enlargePrompt
-      ? await rememberedDescription(path.basename(initPath))
-      : await resolveEnlargeDescription(job));
+    const description = job.enlargeDescription ?? await resolveEnlargeDescription(job);
     enlargeSubject = description.subject;
     enlargeStyle = description.style;
   } else {
@@ -1767,6 +1823,102 @@ const jobQueue = createJobQueue({
   },
 });
 
+function actionIconPrompt(action) {
+  const idea = String(action.iconPrompt || action.prompt || action.label).trim();
+  return [
+    `A square toolbar action thumbnail for “${action.label}”.`,
+    idea,
+    "Single bold visual metaphor, centered and immediately readable at small size.",
+    "Minimal retro-futurist industrial UI illustration, graphite gray with one muted red accent, soft neutral background, clean silhouette, no words, no letters, no border, no watermark.",
+  ].join(" ");
+}
+
+const actionIconTasks = new Map();
+
+async function generateActionIcon(action, { replace = false } = {}) {
+  await ensureDirs();
+  const id = safeBasename(action.id).replace(/\.[^.]+$/, "");
+  if (!id) throw new Error("Action icon needs an id.");
+  const outputPath = path.join(ACTION_ICONS_DIR, `${id}.png`);
+  if (!replace) {
+    try {
+      await fs.access(outputPath);
+      return `/action-icons/${encodeURIComponent(id)}.png`;
+    } catch {
+      // Generate the missing icon.
+    }
+  }
+  if (actionIconTasks.has(id)) return actionIconTasks.get(id);
+  const task = jobQueue.runGenerate(async () => {
+    if (!(await refreshKleinAvailability())) throw new Error(`${MODEL} is not downloaded.`);
+    await releaseLocalModelsForGenerate();
+    const token = randomUUID();
+    const promptPath = path.join(PREVIEW_DIR, `action-${token}.txt`);
+    const temporary = path.join(ACTION_ICONS_DIR, `.${id}-${token}.png`);
+    const seed = Math.floor(Math.random() * 2 ** 31);
+    await fs.writeFile(promptPath, actionIconPrompt(action));
+    setKleinState({ loaded: true, action: "load", percent: 4, message: "Action thumbnail" });
+    try {
+      await runCommand("draw-things-cli", [
+        "generate",
+        "--model",
+        MODEL,
+        "--prompt-file",
+        promptPath,
+        "--width",
+        "128",
+        "--height",
+        "128",
+        "--steps",
+        "4",
+        "--seed",
+        String(seed),
+        "--config-json",
+        JSON.stringify({ sampler: DEFAULT_SAMPLER }),
+        "--output",
+        temporary,
+        "--disable-preview",
+        "--no-download-missing",
+      ]);
+      await fs.rename(temporary, outputPath);
+      setKleinState({ loaded: true, action: "idle", percent: 100, message: "Draw Things" });
+      return `/action-icons/${encodeURIComponent(id)}.png`;
+    } finally {
+      await fs.unlink(promptPath).catch(() => {});
+      await fs.unlink(temporary).catch(() => {});
+    }
+  });
+  actionIconTasks.set(id, task);
+  try {
+    return await task;
+  } finally {
+    actionIconTasks.delete(id);
+  }
+}
+
+async function imageActions() {
+  const custom = await readCustomActions();
+  const builtins = await Promise.all(
+    BUILTIN_IMAGE_ACTIONS.map(async (action) => {
+      let iconReady = false;
+      try {
+        await fs.access(path.join(ACTION_ICONS_DIR, `${action.id}.png`));
+        iconReady = true;
+      } catch {
+        // The client will show a placeholder while the local model generates it.
+      }
+      return {
+        id: action.id,
+        label: action.label,
+        icon: `/action-icons/${encodeURIComponent(action.id)}.png`,
+        iconReady,
+        custom: false,
+      };
+    }),
+  );
+  return { builtins, custom };
+}
+
 async function enqueueStudioJob(req, res, { rewrite = null, action = "generate" } = {}) {
   req.setTimeout(0);
   const rewriteAction = rewrite?.action ? String(rewrite.action) : "";
@@ -1883,6 +2035,64 @@ async function enqueueStudioJob(req, res, { rewrite = null, action = "generate" 
   busy = true;
   jobQueue.enqueue(job);
 }
+
+app.get("/api/image-actions", async (_req, res) => {
+  try {
+    await ensureDirs();
+    const actions = await imageActions();
+    res.json(actions);
+    const missing = BUILTIN_IMAGE_ACTIONS.filter(
+      (action) => !actions.builtins.find((item) => item.id === action.id)?.iconReady,
+    );
+    if (missing.length) {
+      Promise.allSettled(missing.map((action) => generateActionIcon(action))).then((results) => {
+        const failed = results.filter((result) => result.status === "rejected");
+        if (failed.length) {
+          console.warn(`[action-icons] ${failed.length} built-in icon(s) could not be generated`);
+        }
+      });
+    }
+  } catch (error) {
+    res.status(500).json({ error: publicError(error) });
+  }
+});
+
+app.post("/api/image-actions", async (req, res) => {
+  const label = String(req.body?.label ?? "").trim().slice(0, 32);
+  const type = String(req.body?.type ?? "").trim();
+  const prompt = String(req.body?.prompt ?? "").trim().slice(0, 1000);
+  if (!label) {
+    res.status(400).json({ error: "Give the custom action a name." });
+    return;
+  }
+  if (!CUSTOM_ACTION_TYPES.has(type)) {
+    res.status(400).json({ error: "Choose a valid custom action type." });
+    return;
+  }
+  if (!prompt) {
+    res.status(400).json({ error: "Add the prompt this action should apply." });
+    return;
+  }
+  try {
+    const current = await readCustomActions();
+    if (current.length >= 24) {
+      res.status(400).json({ error: "You can save up to 24 custom actions." });
+      return;
+    }
+    const action = customActionResponse({
+      id: `custom-${randomUUID()}`,
+      label,
+      type,
+      prompt,
+      createdAt: new Date().toISOString(),
+    });
+    await generateActionIcon(action);
+    await writeCustomActions([...current, action]);
+    res.status(201).json({ action });
+  } catch (error) {
+    res.status(500).json({ error: publicError(error) });
+  }
+});
 
 app.get("/api/config", (_req, res) => {
   res.json({
@@ -2096,6 +2306,9 @@ app.post("/api/import", async (req, res) => {
     const entry = { filename: unique, createdAt: new Date().toISOString(), ...size };
     await saveImageMetadata(entry);
     res.json({ image: imageResponse(entry) });
+    ensureImageDescription(unique, filePath).catch((err) => {
+      console.warn(`[klein import] background describe failed for ${unique}: ${err.message || err}`);
+    });
   } catch (error) {
     res.status(500).json({ error: publicError(error) });
   }

@@ -1,6 +1,7 @@
 export function createJobQueue({ rewriteJobs, generateJob, unloadText, onIdle, log = console.log } = {}) {
   const pending = [];
   const textWaiters = [];
+  const generateWaiters = [];
   let pumping = false;
   let phase = "idle";
   let current = null;
@@ -18,6 +19,7 @@ export function createJobQueue({ rewriteJobs, generateJob, unloadText, onIdle, l
       rewrite: jobs.filter((job) => job.stage === "rewrite").length,
       generate: jobs.filter((job) => job.stage === "generate").length,
       text: textWaiters.length,
+      utilityGenerate: generateWaiters.length,
     };
   }
 
@@ -92,12 +94,13 @@ export function createJobQueue({ rewriteJobs, generateJob, unloadText, onIdle, l
         }
 
         const generateBatch = pending.filter((job) => job.stage === "generate" && !job.cancelled);
-        if (!generateBatch.length) {
+        const utilityBatch = generateWaiters.splice(0);
+        if (!generateBatch.length && !utilityBatch.length) {
           if (!hadText) break;
           continue;
         }
         phase = "generate";
-        logState(`generate batch ${generateBatch.length}`);
+        logState(`generate batch ${generateBatch.length + utilityBatch.length}`);
         for (const gen of generateBatch) {
           if (gen.cancelled || gen.stage !== "generate") continue;
           current = gen;
@@ -110,6 +113,13 @@ export function createJobQueue({ rewriteJobs, generateJob, unloadText, onIdle, l
             fail(gen, error);
           }
           current = null;
+        }
+        for (const waiter of utilityBatch) {
+          try {
+            waiter.resolve(await waiter.fn());
+          } catch (error) {
+            waiter.reject(error);
+          }
         }
       }
     } catch (error) {
@@ -124,7 +134,7 @@ export function createJobQueue({ rewriteJobs, generateJob, unloadText, onIdle, l
         // Unload is best-effort.
       }
       prune();
-      if (activeJobs().length || textWaiters.length) pump();
+      if (activeJobs().length || textWaiters.length || generateWaiters.length) pump();
       else {
         logState("idle");
         try {
@@ -147,6 +157,13 @@ export function createJobQueue({ rewriteJobs, generateJob, unloadText, onIdle, l
       return new Promise((resolve, reject) => {
         textWaiters.push({ fn, resolve, reject });
         logState("+text");
+        pump();
+      });
+    },
+    runGenerate(fn) {
+      return new Promise((resolve, reject) => {
+        generateWaiters.push({ fn, resolve, reject });
+        logState("+utility-generate");
         pump();
       });
     },
@@ -176,7 +193,7 @@ export function createJobQueue({ rewriteJobs, generateJob, unloadText, onIdle, l
     },
     snapshot,
     isBusy() {
-      return pumping || activeJobs().length > 0 || textWaiters.length > 0;
+      return pumping || activeJobs().length > 0 || textWaiters.length > 0 || generateWaiters.length > 0;
     },
   };
 }

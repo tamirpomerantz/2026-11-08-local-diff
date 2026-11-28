@@ -866,10 +866,15 @@ export function ImageCanvas() {
 
   const onSelectionChange = useCallback(({ nodes: selectedNodes }) => {
     setMultiNodeSelection(selectedNodes.length > 1);
-    const picked = selectedNodes.find((node) => node.data?.image?.filename && !node.data?.generating);
-    if (picked?.data?.image) {
-      window.dispatchEvent(new CustomEvent("klein:select", { detail: { image: picked.data.image } }));
-    }
+    const usable = menuableNodes(selectedNodes);
+    const picked = usable.length === 1 ? usable[0] : null;
+    window.dispatchEvent(
+      new CustomEvent("klein:select", {
+        detail: picked
+          ? { image: picked.data.image, nodeId: picked.id, count: 1 }
+          : { image: null, nodeId: null, count: usable.length },
+      }),
+    );
   }, []);
 
   useEffect(() => {
