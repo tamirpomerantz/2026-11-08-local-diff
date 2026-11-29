@@ -19,6 +19,8 @@ const MANIFEST_PATH = path.join(GENERATED_DIR, "manifest.json");
 const CANVAS_PATH = path.join(GENERATED_DIR, "canvas.json");
 const CUSTOM_ACTIONS_PATH = path.join(GENERATED_DIR, "custom-actions.json");
 const ACTION_ICONS_DIR = path.join(GENERATED_DIR, "action-icons");
+const MY_ICONS_DIR = path.join(__dirname, "my-icons");
+const CUSTOM_ACTION_ICON_BASE = path.join(MY_ICONS_DIR, "person-base.png");
 const DEBUG_LOG_PATH = path.join(__dirname, "klein-debug.log");
 const PUBLIC_DIR = path.join(__dirname, "public");
 const PYTHON = path.join(__dirname, ".venv", "bin", "python3.13");
@@ -167,13 +169,14 @@ const SAMPLERS = [
   { id: 18, name: "UniPC AYS", hint: "Versatile quality at 2–4 steps" },
 ];
 const DEFAULT_SAMPLER = 16;
+const CUSTOM_ACTION_ICON_STRENGTH = 0.9;
 const CUSTOM_ACTION_TYPES = new Set(["change-style", "change-subject", "custom-prompt"]);
 const BUILTIN_IMAGE_ACTIONS = [
-  { id: "enlarge", label: "Enlarge", iconPrompt: "an image expanding beyond a smaller frame, crisp resize arrows" },
-  { id: "closeup", label: "Close up", iconPrompt: "a magnifying glass framing a tightly cropped face" },
-  { id: "prompt", label: "Prompt", iconPrompt: "a graphite pencil editing a short image prompt" },
-  { id: "twin", label: "Twin image", iconPrompt: "two matching picture frames side by side like twins" },
-  { id: "shuffle", label: "Shuffle", iconPrompt: "two crossing shuffle arrows transforming one picture into another" },
+  { id: "enlarge", label: "Enlarge", icon: "enlarge.png" },
+  { id: "closeup", label: "Close up", icon: "closeup.png" },
+  { id: "prompt", label: "Prompt", icon: "edit.png" },
+  { id: "twin", label: "Twin image", icon: "twin.png" },
+  { id: "shuffle", label: "Shuffle", icon: "blender.png" },
 ];
 
 function findSampler(id) {
@@ -190,6 +193,7 @@ const app = express();
 app.use(express.json({ limit: "20mb" }));
 app.use("/generated", express.static(GENERATED_DIR));
 app.use("/action-icons", express.static(ACTION_ICONS_DIR));
+app.use("/my-icons", express.static(MY_ICONS_DIR));
 app.use(
   "/preview",
   express.static(PREVIEW_DIR, {
@@ -1824,12 +1828,18 @@ const jobQueue = createJobQueue({
 });
 
 function actionIconPrompt(action) {
-  const idea = String(action.iconPrompt || action.prompt || action.label).trim();
+  const idea = String(action.prompt || action.label).trim();
+  const manipulation = action.type === "change-style"
+    ? `Change only the figure's visual style to: ${idea}`
+    : action.type === "change-subject"
+      ? `Change only the figure itself according to: ${idea}`
+      : `Apply this edit to the figure: ${idea}`;
   return [
-    `A square toolbar action thumbnail for “${action.label}”.`,
-    idea,
-    "Single bold visual metaphor, centered and immediately readable at small size.",
-    "Minimal retro-futurist industrial UI illustration, graphite gray with one muted red accent, soft neutral background, clean silhouette, no words, no letters, no border, no watermark.",
+    manipulation,
+    "Use the supplied person image as the edit target.",
+    "Keep the same single person, pose, silhouette, scale, centered composition, gray background, lighting direction, and soft floor shadow unless the requested edit explicitly requires changing one of them.",
+    "The result is a square 128-pixel toolbar thumbnail, so make the requested manipulation bold and immediately readable.",
+    "No text, letters, labels, watermark, border, extra people, or unrelated objects.",
   ].join(" ");
 }
 
@@ -1855,7 +1865,6 @@ async function generateActionIcon(action, { replace = false } = {}) {
     const token = randomUUID();
     const promptPath = path.join(PREVIEW_DIR, `action-${token}.txt`);
     const temporary = path.join(ACTION_ICONS_DIR, `.${id}-${token}.png`);
-    const seed = Math.floor(Math.random() * 2 ** 31);
     await fs.writeFile(promptPath, actionIconPrompt(action));
     setKleinState({ loaded: true, action: "load", percent: 4, message: "Action thumbnail" });
     try {
@@ -1865,16 +1874,14 @@ async function generateActionIcon(action, { replace = false } = {}) {
         MODEL,
         "--prompt-file",
         promptPath,
+        "--image",
+        CUSTOM_ACTION_ICON_BASE,
+        "--strength",
+        String(CUSTOM_ACTION_ICON_STRENGTH),
         "--width",
         "128",
         "--height",
         "128",
-        "--steps",
-        "4",
-        "--seed",
-        String(seed),
-        "--config-json",
-        JSON.stringify({ sampler: DEFAULT_SAMPLER }),
         "--output",
         temporary,
         "--disable-preview",
@@ -1896,26 +1903,37 @@ async function generateActionIcon(action, { replace = false } = {}) {
   }
 }
 
+async function refreshStaleCustomActionIcons(actions) {
+  const baseStat = await fs.stat(CUSTOM_ACTION_ICON_BASE);
+  const stale = [];
+  for (const action of actions) {
+    try {
+      const iconStat = await fs.stat(path.join(ACTION_ICONS_DIR, `${safeBasename(action.id)}.png`));
+      if (iconStat.mtimeMs < baseStat.mtimeMs) stale.push(action);
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+      stale.push(action);
+    }
+  }
+  if (!stale.length) return;
+  const results = await Promise.allSettled(
+    stale.map((action) => generateActionIcon(action, { replace: true })),
+  );
+  const failed = results.filter((result) => result.status === "rejected");
+  if (failed.length) {
+    console.warn(`[action-icons] ${failed.length} custom icon edit(s) could not be generated`);
+  }
+}
+
 async function imageActions() {
   const custom = await readCustomActions();
-  const builtins = await Promise.all(
-    BUILTIN_IMAGE_ACTIONS.map(async (action) => {
-      let iconReady = false;
-      try {
-        await fs.access(path.join(ACTION_ICONS_DIR, `${action.id}.png`));
-        iconReady = true;
-      } catch {
-        // The client will show a placeholder while the local model generates it.
-      }
-      return {
-        id: action.id,
-        label: action.label,
-        icon: `/action-icons/${encodeURIComponent(action.id)}.png`,
-        iconReady,
-        custom: false,
-      };
-    }),
-  );
+  const builtins = BUILTIN_IMAGE_ACTIONS.map((action) => ({
+    id: action.id,
+    label: action.label,
+    icon: `/my-icons/${encodeURIComponent(action.icon)}`,
+    iconReady: true,
+    custom: false,
+  }));
   return { builtins, custom };
 }
 
@@ -2039,19 +2057,9 @@ async function enqueueStudioJob(req, res, { rewrite = null, action = "generate" 
 app.get("/api/image-actions", async (_req, res) => {
   try {
     await ensureDirs();
+    await refreshStaleCustomActionIcons(await readCustomActions());
     const actions = await imageActions();
     res.json(actions);
-    const missing = BUILTIN_IMAGE_ACTIONS.filter(
-      (action) => !actions.builtins.find((item) => item.id === action.id)?.iconReady,
-    );
-    if (missing.length) {
-      Promise.allSettled(missing.map((action) => generateActionIcon(action))).then((results) => {
-        const failed = results.filter((result) => result.status === "rejected");
-        if (failed.length) {
-          console.warn(`[action-icons] ${failed.length} built-in icon(s) could not be generated`);
-        }
-      });
-    }
   } catch (error) {
     res.status(500).json({ error: publicError(error) });
   }

@@ -1715,7 +1715,7 @@ select,
 }
 
 .board-frost {
-  background: linear-gradient(270deg, rgba(34, 35, 34, 0.38), rgba(34, 35, 34, 0));
+  background: transparent;
   backdrop-filter: none;
   -webkit-backdrop-filter: none;
   mask-image: linear-gradient(270deg, #000 0%, #000 72%, transparent 100%);
@@ -1728,25 +1728,19 @@ select,
 }
 
 .board .edge-content {
-  gap: 11px;
-  min-height: calc(100vh - 28px);
-  padding: 48px 10px 12px;
-  background: linear-gradient(145deg, #5a5b5a, #3c3d3d 42%, #303131);
-  border: 1px solid #262727;
-  border-radius: 8px;
-  box-shadow: 0 2px 0 #999 inset, 0 -2px 0 #202020 inset,
-    2px 3px 2px #252525, 8px 12px 28px #0007;
+  gap: 0;
+  min-height: 0;
+  padding: 10px;
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  filter: drop-shadow(5px 9px 9px #17181780);
   position: relative;
 }
 
 .board .edge-content::before {
-  content: "";
-  position: absolute;
-  inset: 2px;
-  border: 1px solid #858686;
-  border-radius: 6px;
-  opacity: 0.48;
-  pointer-events: none;
+  content: none;
 }
 
 .kai-titlebar {
@@ -1783,17 +1777,30 @@ select,
 }
 
 .describe-stack {
-  gap: 9px;
+  gap: 0;
 }
 
 .describe {
   min-height: 92px;
   padding: 31px 12px 11px;
-  background: linear-gradient(145deg, #e2e2df, #b7b8b7);
+  background:
+    linear-gradient(90deg, #8b8d8c 0, #d9dad7 2px, transparent 6px),
+    linear-gradient(145deg, #e7e7e4 0%, #c6c7c5 48%, #aaacab 100%);
   border: 1px solid #727473;
-  border-radius: 4px;
+  border-radius: 0;
   outline: 0;
-  box-shadow: var(--shadow-strip);
+  box-shadow: 1px 1px 0 #fafaf7 inset, -1px -1px 0 #686a69 inset;
+}
+
+.describe:first-child {
+  border-radius: 12px 12px 5px 5px;
+}
+
+.describe + .describe {
+  margin-top: -3px;
+  border-radius: 5px;
+  box-shadow: 1px 1px 0 #fafaf7 inset, -1px -1px 0 #686a69 inset,
+    0 -1px 4px #484a4980;
 }
 
 .describe::after {
@@ -1877,11 +1884,15 @@ select,
 
 .strip {
   position: relative;
+  margin-top: -3px;
   padding: 35px 12px 13px;
-  background: linear-gradient(145deg, #dfdfdc, #b5b6b5);
+  background:
+    linear-gradient(90deg, #898b8a 0, #d8d9d6 2px, transparent 6px),
+    linear-gradient(145deg, #e4e4e1 0%, #c4c5c3 50%, #aaacab 100%);
   border: 1px solid #727473;
-  border-radius: 4px;
-  box-shadow: var(--shadow-strip);
+  border-radius: 5px 5px 12px 12px;
+  box-shadow: 1px 1px 0 #fafaf7 inset, -1px -1px 0 #606261 inset,
+    0 -1px 4px #484a4980;
 }
 
 .strip-heading {
@@ -2197,6 +2208,6 @@ select,
 
   .board .edge-content {
     min-height: 0;
-    padding-top: 48px;
+    padding: 10px 0;
   }
 }

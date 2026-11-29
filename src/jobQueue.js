@@ -1,4 +1,11 @@
-export function createJobQueue({ rewriteJobs, generateJob, unloadText, onIdle, log = console.log } = {}) {
+export function createJobQueue({
+  rewriteJobs,
+  generateJob,
+  unloadText,
+  onIdle,
+  log = console.log,
+  generateRetries = 3,
+} = {}) {
   const pending = [];
   const textWaiters = [];
   const generateWaiters = [];
@@ -110,7 +117,21 @@ export function createJobQueue({ rewriteJobs, generateJob, unloadText, onIdle, l
             gen.stage = "done";
             remove(gen);
           } catch (error) {
-            fail(gen, error);
+            const failures = (gen.generateFailures ?? 0) + 1;
+            gen.generateFailures = failures;
+            if (!gen.cancelled && !error?.cancelled && failures <= generateRetries) {
+              try {
+                gen.send?.({
+                  type: "status",
+                  message: `Generation failed. Retrying (${failures}/${generateRetries})…`,
+                });
+              } catch {
+                // A disconnected client will cancel the job through its abort signal.
+              }
+              logState(`retry ${gen.action || "klein"} ${failures}/${generateRetries}`);
+            } else {
+              fail(gen, error);
+            }
           }
           current = null;
         }

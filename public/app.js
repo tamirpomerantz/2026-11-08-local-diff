@@ -315,11 +315,11 @@ let images = [];
 let selected = null;
 let actionDockTarget = null;
 const BUILTIN_IMAGE_ACTIONS = [
-  { id: "enlarge", label: "Enlarge", icon: "/action-icons/enlarge.png", iconReady: false, fallbackIcon: "maximize-2", custom: false },
-  { id: "closeup", label: "Close up", icon: "/action-icons/closeup.png", iconReady: false, fallbackIcon: "zoom-in", custom: false },
-  { id: "prompt", label: "Prompt", icon: "/action-icons/prompt.png", iconReady: false, fallbackIcon: "pencil", custom: false },
-  { id: "twin", label: "Twin image", icon: "/action-icons/twin.png", iconReady: false, fallbackIcon: "images", custom: false },
-  { id: "shuffle", label: "Shuffle", icon: "/action-icons/shuffle.png", iconReady: false, fallbackIcon: "shuffle", custom: false },
+  { id: "enlarge", label: "Enlarge", icon: "/my-icons/enlarge.png", iconReady: true, fallbackIcon: "maximize-2", custom: false },
+  { id: "closeup", label: "Close up", icon: "/my-icons/closeup.png", iconReady: true, fallbackIcon: "zoom-in", custom: false },
+  { id: "prompt", label: "Prompt", icon: "/my-icons/edit.png", iconReady: true, fallbackIcon: "pencil", custom: false },
+  { id: "twin", label: "Twin image", icon: "/my-icons/twin.png", iconReady: true, fallbackIcon: "images", custom: false },
+  { id: "shuffle", label: "Shuffle", icon: "/my-icons/blender.png", iconReady: true, fallbackIcon: "shuffle", custom: false },
 ];
 const ACTION_FALLBACK_BY_ID = Object.fromEntries(
   BUILTIN_IMAGE_ACTIONS.map((action) => [action.id, action.fallbackIcon]),
@@ -1967,8 +1967,8 @@ async function runGenerateJob(job) {
   }
 }
 
-// Leave room for image requests alongside the two persistent watch streams.
-const MAX_GENERATION_STREAMS = 3;
+// Keep exactly one generation request active; the rest remain in the client queue.
+const MAX_GENERATION_STREAMS = 1;
 let inflightJobs = 0;
 let queueFailed = 0;
 
