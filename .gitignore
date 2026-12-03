@@ -5,9 +5,12 @@ public/canvas.js.map
 .venv
 .hf-cache
 models
-python/__pycache__
 *.pyc
 generated
 .env
 .DS_Store
 klein-debug.log
+*.map
+.claude/settings.local.json
+npm-debug.log*
+__pycache__

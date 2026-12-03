@@ -1365,7 +1365,7 @@ select {
   height: 128px;
   overflow: hidden;
   color: #5f605f;
-  background: linear-gradient(145deg, #c7c8c5, #949593);
+  background: #aaa;
   border: 1px solid #666865;
   border-radius: 3px;
   box-shadow: 1px 1px #f5f5f2 inset, -1px -1px #555 inset;
@@ -2147,6 +2147,88 @@ select,
 
 .canvas-image-card.is-generating {
   background: linear-gradient(110deg, #777876 0%, #777876 35%, #d7d8d5 50%, #777876 65%, #777876 100%);
+  /* The shorthand above resets background-size; without this the sheen never moves. */
+  background-size: 300% 100%;
+  animation:
+    mock3d-shimmer 2.6s cubic-bezier(0.45, 0, 0.25, 1) infinite,
+    generating-breathe 2.6s ease-in-out infinite;
+}
+
+.canvas-image-card.is-generating.has-image {
+  animation: none;
+}
+
+@keyframes generating-breathe {
+  0%,
+  100% {
+    border-color: #9b9d9c;
+    box-shadow: inset 0 0 0 1px #ffffff22, inset 0 0 18px #00000026;
+  }
+  50% {
+    border-color: #b6b8b6;
+    box-shadow: inset 0 0 0 1px #ffffff55, inset 0 0 26px #ffffff2e;
+  }
+}
+
+.canvas-image-progress {
+  position: absolute;
+  left: 10px;
+  right: 10px;
+  bottom: 10px;
+  height: 4px;
+  overflow: hidden;
+  background: #3a3b3a99;
+  border-radius: 2px;
+  box-shadow: 0 1px #ffffff40, 1px 1px 2px #0006 inset;
+}
+
+.canvas-image-progress span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #b30f16, #ef1822 70%, #ff7a7f);
+  border-radius: 2px;
+  box-shadow: 0 0 6px #ef182299;
+  transition: width 0.6s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.canvas-image-progress.is-indeterminate span {
+  width: 35%;
+  animation: generating-indeterminate 1.4s ease-in-out infinite;
+}
+
+@keyframes generating-indeterminate {
+  0% {
+    transform: translateX(-110%);
+  }
+  100% {
+    transform: translateX(300%);
+  }
+}
+
+.canvas-image-card.has-image .canvas-image-progress {
+  display: none;
+}
+
+.canvas-image-generating-badge .canvas-image-generating-spinner + span {
+  animation: generating-text-pulse 2.6s ease-in-out infinite;
+}
+
+@keyframes generating-text-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.72;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .canvas-image-card.is-generating,
+  .canvas-image-progress.is-indeterminate span,
+  .canvas-image-generating-badge .canvas-image-generating-spinner + span {
+    animation: none;
+  }
 }
 
 .canvas-image-aspect {
@@ -2209,5 +2291,183 @@ select,
   .board .edge-content {
     min-height: 0;
     padding: 10px 0;
+  }
+}
+
+
+/* Visual aspect picker */
+.ratio-control {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.ratio-picker {
+  display: grid;
+  grid-template-columns: repeat(9, minmax(0, 1fr));
+  gap: 2px;
+  padding: 3px;
+  background: linear-gradient(#8a8b89, #b9bab8 12%, #c6c7c5);
+  border: 1px solid #777876;
+  border-radius: 4px;
+  box-shadow: 1px 1px 2px #444 inset, 0 1px #fff;
+}
+
+.ratio-option {
+  appearance: none;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  min-width: 0;
+  padding: 5px 0 4px;
+  border: 1px solid transparent;
+  border-radius: 3px;
+  background: transparent;
+  color: #4a4b4a;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.ratio-option:hover:not(:disabled) {
+  background: linear-gradient(#e9e9e6, #d2d3d1);
+  border-color: #8d8e8c;
+}
+
+.ratio-option:focus {
+  outline: none;
+}
+
+.ratio-option:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 1px;
+}
+
+.ratio-thumb {
+  display: block;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  background: linear-gradient(160deg, #fbfbf9, #d6d7d4);
+  border: 1px solid #6f706e;
+  border-radius: 2px;
+  box-shadow: 0 1px 1px #0003;
+}
+
+.ratio-name {
+  font-size: 8px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1;
+  white-space: nowrap;
+  text-transform: none;
+}
+
+.ratio-option[aria-checked="true"] {
+  background: linear-gradient(#3d76c4, #235ba8 60%, #1c4b8c);
+  border-color: #163d73;
+  box-shadow: 0 1px #ffffff55 inset, 0 1px 2px #0005;
+  color: #fff;
+  text-shadow: 0 1px #0006;
+}
+
+.ratio-option[aria-checked="true"] .ratio-thumb {
+  background: linear-gradient(160deg, #ffffff, #dbe7f7);
+  border-color: #0f2f5c;
+}
+
+.ratio-picker.is-disabled .ratio-option {
+  cursor: default;
+}
+
+.ratio-picker.is-disabled .ratio-option:not([aria-checked="true"]) {
+  opacity: 0.5;
+}
+
+/* Action dock: one flat #AAA surface; icons melt into it, labels on hover */
+.image-action-dock,
+.image-action-dock[class] {
+  right: 16px;
+  bottom: 16px;
+  left: 16px;
+  padding: 8px 16px;
+  background: #aaa;
+  border-width: 1px;
+  border-radius: 7px;
+  box-shadow: 0 1px #d4d4d4 inset, 4px 7px 14px #1119;
+}
+
+.image-action-list {
+  gap: 4px;
+}
+
+.image-action {
+  position: relative;
+  flex: 0 0 128px;
+  width: 128px;
+  padding: 0;
+  gap: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.image-action:hover,
+.image-action:focus-visible {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+}
+
+.image-action:focus-visible .image-action-art {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+}
+
+.image-action-art {
+  background: #aaa;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.image-action-art img {
+  transition: transform 160ms ease;
+}
+
+.image-action:hover:not(:disabled) .image-action-art img {
+  transform: translateY(-3px);
+}
+
+.image-action-label {
+  position: absolute;
+  left: 50%;
+  bottom: 6px;
+  width: auto;
+  max-width: calc(100% - 12px);
+  padding: 3px 8px;
+  color: #eee;
+  background: linear-gradient(#5c5d5c, #323333);
+  border: 1px solid #202120;
+  border-radius: 4px;
+  box-shadow: 0 1px #888 inset, 1px 2px 4px #0006;
+  font-size: 11px;
+  line-height: 14px;
+  text-shadow: 0 1px #111;
+  opacity: 0;
+  transform: translate(-50%, 4px);
+  transition: opacity 140ms ease, transform 140ms ease;
+  pointer-events: none;
+}
+
+.image-action:hover .image-action-label,
+.image-action:focus-visible .image-action-label {
+  opacity: 1;
+  transform: translate(-50%, 0);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .image-action-art img,
+  .image-action-label {
+    transition: none;
   }
 }

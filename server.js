@@ -1,8 +1,7 @@
 import express from "express";
 import * as esbuild from "esbuild";
 import { spawn, execFile } from "child_process";
-import { watch } from "node:fs";
-import readline from "node:readline";
+import { existsSync, watch } from "node:fs";
 import { randomBytes, randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import os from "node:os";
@@ -23,9 +22,10 @@ const MY_ICONS_DIR = path.join(__dirname, "my-icons");
 const CUSTOM_ACTION_ICON_BASE = path.join(MY_ICONS_DIR, "person-base.png");
 const DEBUG_LOG_PATH = path.join(__dirname, "klein-debug.log");
 const PUBLIC_DIR = path.join(__dirname, "public");
-const PYTHON = path.join(__dirname, ".venv", "bin", "python3.13");
-const WORKER_SCRIPT = path.join(__dirname, "python", "worker.py");
-const HF_HOME = process.env.HF_HOME ?? path.join(__dirname, ".hf-cache");
+// Python is optional: with Pillow it gives a Lanczos resize before enlarge,
+// otherwise macOS sips is used. Prefer the project venv if one exists.
+const VENV_PYTHON = path.join(__dirname, ".venv", "bin", "python3");
+const PYTHON = existsSync(VENV_PYTHON) ? VENV_PYTHON : "python3";
 
 const MODEL = process.env.DRAWTHINGS_MODEL ?? "flux_2_klein_4b_q8p.ckpt";
 const FAL_VISION_URL = "https://fal.run/fal-ai/any-llm/vision";
@@ -117,6 +117,7 @@ const COMBINE_TEXT_SYSTEM_PROMPT =
 const SHORT_SIDE = 128;
 const ENLARGE_LONG_SIDE = 1024;
 const ENLARGE_STRENGTH = 1;
+const ENLARGE_STEPS = 4;
 const ENLARGE_PROMPT =
   "Upscale to crisp photorealistic high resolution, sharp focus, clean edges, deblurred, textured. Strictly preserve the exact original color palette, hue, saturation, contrast, lighting, and surface finish without adding new textures or altering style.";
 const ENLARGE_SYSTEM_PROMPT =
@@ -130,6 +131,7 @@ const ENLARGE_SYSTEM_PROMPT =
   "- Output ONLY the prompt text. No quotes, no explanations, no preamble.";
 const execFileAsync = promisify(execFile);
 const PORT = Number(process.env.PORT ?? 3456);
+const HOST = process.env.HOST ?? "127.0.0.1";
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp"]);
 const MIN_SLOTS = 1;
 const MAX_SLOTS = 1;
@@ -188,6 +190,18 @@ function findSampler(id) {
 }
 
 await loadEnvFile(path.join(__dirname, ".env"));
+// Point DRAWTHINGS_CLI at a specific build (e.g. the stable Homebrew keg) in .env.
+const DRAWTHINGS_CLI = process.env.DRAWTHINGS_CLI || "draw-things-cli";
+
+// Newer builds may route jobs to Draw Things cloud compute unless --local is
+// passed; older stable builds have no cloud mode and reject the flag.
+let localFlagPromise = null;
+function localFlag() {
+  localFlagPromise ??= runCommand(DRAWTHINGS_CLI, ["generate", "--help"])
+    .then(({ stdout, stderr }) => (/^\s+--local\b/m.test(`${stdout}\n${stderr}`) ? ["--local"] : []))
+    .catch(() => []);
+  return localFlagPromise;
+}
 
 const app = express();
 app.use(express.json({ limit: "20mb" }));
@@ -237,11 +251,6 @@ function resetModelState() {
   modelState.memoryGb = 0;
 }
 
-function applyModelEvent(event) {
-  if (typeof event.memoryGb === "number") modelState.memoryGb = event.memoryGb;
-  broadcastModels();
-}
-
 function setKleinState({ loaded, action = "idle", percent = 0, message = "" }) {
   modelState.klein.loaded = Boolean(loaded);
   modelState.klein.action = action;
@@ -288,7 +297,10 @@ async function lanczosResize(src, dest, width, height) {
   }
 }
 
-function sizeForRatio(ratio) {
+// Draw Things only accepts multiples of 64, so at a 128px short side 5:4, 4:3
+// and 3:2 all render as 192x128. Bigger exact sizes are several times slower
+// on an 8 GB Mac, so render on the 64 grid and center-crop to the true ratio.
+function generateSizeForRatio(ratio) {
   if (ratio.w === ratio.h) return { width: SHORT_SIDE, height: SHORT_SIDE };
   if (ratio.w > ratio.h) {
     return { width: snap64((SHORT_SIDE * ratio.w) / ratio.h), height: SHORT_SIDE };
@@ -296,8 +308,29 @@ function sizeForRatio(ratio) {
   return { width: SHORT_SIDE, height: snap64((SHORT_SIDE * ratio.h) / ratio.w) };
 }
 
+function sizeForRatio(ratio) {
+  const generate = generateSizeForRatio(ratio);
+  const target = ratio.w / ratio.h;
+  let width = generate.width;
+  let height = generate.height;
+  if (width / height > target) width = Math.round(height * target);
+  else height = Math.round(width / target);
+  return { width, height, generateWidth: generate.width, generateHeight: generate.height };
+}
+
+async function cropToSize(filePath, width, height) {
+  const current = await imageSize(filePath);
+  if (current.width === width && current.height === height) return current;
+  // sips -c crops around the center.
+  await runCommand("sips", ["-c", String(height), String(width), filePath]);
+  return imageSize(filePath);
+}
+
 function ratiosWithSizes() {
-  return RATIOS.map((ratio) => ({ id: ratio.id, ...sizeForRatio(ratio) }));
+  return RATIOS.map((ratio) => {
+    const { width, height } = sizeForRatio(ratio);
+    return { id: ratio.id, width, height };
+  });
 }
 
 function findRatio(id) {
@@ -1044,8 +1077,15 @@ async function ensureImageDescription(filename, filePath, existingSubject = "", 
 const DEFAULT_CANVAS = { viewport: { x: 0, y: 0, zoom: 1 }, positions: {} };
 
 async function readCanvas() {
+  let raw;
   try {
-    const parsed = JSON.parse(await fs.readFile(CANVAS_PATH, "utf8"));
+    raw = await fs.readFile(CANVAS_PATH, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") console.warn(`[canvas] read failed: ${error.message}`);
+    return { viewport: { ...DEFAULT_CANVAS.viewport }, positions: {} };
+  }
+  try {
+    const parsed = JSON.parse(raw);
     return {
       viewport: parsed?.viewport && typeof parsed.viewport === "object"
         ? parsed.viewport
@@ -1053,13 +1093,30 @@ async function readCanvas() {
       positions:
         parsed?.positions && typeof parsed.positions === "object" ? parsed.positions : {},
     };
-  } catch {
+  } catch (error) {
+    // Keep the unreadable file so a layout is never silently replaced by an empty one.
+    const backup = path.join(GENERATED_DIR, `canvas.corrupt-${Date.now()}.json`);
+    await fs.copyFile(CANVAS_PATH, backup).catch(() => {});
+    console.warn(`[canvas] canvas.json was unreadable (${error.message}); copied it to ${path.basename(backup)}`);
     return { viewport: { ...DEFAULT_CANVAS.viewport }, positions: {} };
   }
 }
 
 async function writeCanvas(data) {
-  await fs.writeFile(CANVAS_PATH, JSON.stringify(data, null, 2));
+  const temporary = path.join(GENERATED_DIR, `.canvas-${randomUUID()}.tmp`);
+  try {
+    await fs.writeFile(temporary, JSON.stringify(data, null, 2));
+    await fs.rename(temporary, CANVAS_PATH);
+  } finally {
+    await fs.unlink(temporary).catch(() => {});
+  }
+}
+
+let canvasWrite = Promise.resolve();
+function enqueueCanvas(task) {
+  const run = canvasWrite.then(task, task);
+  canvasWrite = run.then(() => undefined, () => undefined);
+  return run;
 }
 
 function customActionResponse(action) {
@@ -1210,7 +1267,7 @@ function parseSamplingProgress(text) {
 
 async function drawThingsModelPresent() {
   try {
-    const { stdout, stderr } = await runCommand("draw-things-cli", ["models", "list", "--downloaded-only"]);
+    const { stdout, stderr } = await runCommand(DRAWTHINGS_CLI, ["models", "list", "--downloaded-only"]);
     const text = `${stdout}\n${stderr}`;
     return text.includes(MODEL);
   } catch {
@@ -1233,13 +1290,6 @@ async function releaseLocalModelsForGenerate() {
   await textLlm.unload().catch((error) => {
     console.warn(`[text-llm] unload: ${error.message || error}`);
   });
-  if (!worker.alive) return;
-  await worker
-    .request({ op: "unload", model: "all" })
-    .catch(() => {})
-    .finally(() => {
-      worker.stop();
-    });
 }
 
 const PTY_WRAPPER = `
@@ -1287,7 +1337,34 @@ function consumeITermImages(state, chunk, onPng) {
   }
 }
 
-function generateWithLivePreview({ args, outputPath, previewPath, onPreview, onProgress, signal, logDetails }) {
+function pngSize(buf) {
+  if (!buf || buf.length < 24 || !buf.subarray(0, 8).equals(PNG_SIGNATURE)) return null;
+  return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+}
+
+// Terminal output carries every preview as base64. Strip it (and other escape
+// codes) so an error message is the CLI's actual text, not megabytes of image data.
+function readableCliOutput(text, max = 4000) {
+  const cleaned = String(text ?? "")
+    .replace(/\u001b\]1337;[^\u0007\u001b]*(?:\u0007|\u001b\\)?/g, "")
+    .replace(/[A-Za-z0-9+/=]{200,}/g, "")
+    .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, "")
+    .replace(/\r/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return cleaned.length > max ? `…${cleaned.slice(-max)}` : cleaned;
+}
+
+// Some draw-things-cli builds crash while drawing the terminal preview. After the
+// first such crash, skip the preview path so every job doesn't render twice.
+// KLEIN_LIVE_PREVIEW=0 turns it off from the start.
+let livePreviewDisabled = process.env.KLEIN_LIVE_PREVIEW === "0";
+
+function ptyFailure(message) {
+  return Object.assign(new Error(message), { ptyFailed: true });
+}
+
+function generateWithLivePreview({ args, outputPath, previewPath, width, height, onPreview, onProgress, signal, logDetails }) {
   const previewArgs = [
     ...args,
     // Draw Things disables live terminal previews when an output file is requested.
@@ -1306,7 +1383,7 @@ function generateWithLivePreview({ args, outputPath, previewPath, onPreview, onP
 
   const runWithPty = () =>
     new Promise((resolve, reject) => {
-      const child = trackChild(spawn("python3", ["-u", "-c", PTY_WRAPPER, "draw-things-cli", ...previewArgs], {
+      const child = trackChild(spawn("python3", ["-u", "-c", PTY_WRAPPER, DRAWTHINGS_CLI, ...previewArgs], {
         cwd: __dirname,
         env: {
           ...process.env,
@@ -1357,7 +1434,7 @@ function generateWithLivePreview({ args, outputPath, previewPath, onPreview, onP
         stderr += chunk.toString();
         handleBytes(chunk);
       });
-      child.on("error", reject);
+      child.on("error", (error) => reject(ptyFailure(`PTY wrapper could not start: ${error.message}`)));
       child.on("close", async (code) => {
         signal?.removeEventListener("abort", onAbort);
         await writing;
@@ -1366,7 +1443,20 @@ function generateWithLivePreview({ args, outputPath, previewPath, onPreview, onP
           reject(cancelledError());
           return;
         }
+        if (code === 0 && !lastFrame) {
+          reject(ptyFailure("draw-things-cli finished without a terminal image."));
+          return;
+        }
         if (code === 0 && lastFrame) {
+          const size = pngSize(lastFrame);
+          if (width && height && (!size || size.width !== width || size.height !== height)) {
+            reject(
+              ptyFailure(
+                `Terminal image is ${size ? `${size.width}x${size.height}` : "unreadable"}, expected ${width}x${height}.`,
+              ),
+            );
+            return;
+          }
           try {
             await fs.writeFile(outputPath, lastFrame);
             console.log(`[draw-things-cli] saved final terminal image to ${outputPath}`);
@@ -1377,159 +1467,40 @@ function generateWithLivePreview({ args, outputPath, previewPath, onPreview, onP
           return;
         }
         console.error(`[draw-things-cli] exited with code ${code}`);
-        reject(new Error((stderr || stdout).trim() || `draw-things-cli exited ${code}`));
+        const output = readableCliOutput(stderr || stdout);
+        // No frames at all means the preview path broke (PTY wrapper traceback, or
+        // the CLI crashing while drawing its first preview), not necessarily the model.
+        if (!frames) {
+          livePreviewDisabled = true;
+          console.warn("[draw-things-cli] live preview crashed; using --output for the rest of this session");
+          reject(ptyFailure(output || `draw-things-cli exited ${code}`));
+          return;
+        }
+        reject(new Error(output || `draw-things-cli exited ${code}`));
       });
     });
 
+  const runWithOutput = async () => {
+    try {
+      await runCommand(DRAWTHINGS_CLI, fallbackArgs, { signal });
+    } catch (fallbackError) {
+      if (fallbackError.cancelled) throw fallbackError;
+      throw new Error(readableCliOutput(fallbackError.message) || "draw-things-cli failed.");
+    }
+    return { frames: 0, fallback: true };
+  };
+  if (livePreviewDisabled) return runWithOutput();
+
   return runWithPty().catch(async (error) => {
     if (error.cancelled || signal?.aborted) throw error.cancelled ? error : cancelledError();
-    await runCommand("draw-things-cli", fallbackArgs, { signal });
-    return { frames: 0, fallback: true };
+    // Only rerun when the live-preview path itself failed. A real draw-things-cli
+    // error would fail again and double the wait.
+    if (!error.ptyFailed) throw error;
+    console.warn(`[draw-things-cli] live preview unavailable (${readableCliOutput(error.message, 300)}); rerunning with --output`);
+    return runWithOutput();
   });
 }
 
-class MlxWorker {
-  constructor() {
-    this.proc = null;
-    this.pending = new Map();
-    this.ready = false;
-    this.alive = false;
-    this.lastError = "";
-    this.starting = null;
-    this.restartTimer = null;
-  }
-
-  start() {
-    if (this.ready && this.alive) return Promise.resolve(this);
-    if (this.starting) return this.starting;
-    this.starting = this._spawn().finally(() => {
-      this.starting = null;
-    });
-    return this.starting;
-  }
-
-  async _spawn() {
-    this.stop();
-    this.ready = false;
-    this.alive = false;
-    this.lastError = "";
-
-    await fs.access(PYTHON).catch(() => {
-      throw new Error("Python 3.13 venv is missing. Create it with python3.13 -m venv .venv && .venv/bin/pip install -r requirements.txt");
-    });
-    await fs.access(WORKER_SCRIPT).catch(() => {
-      throw new Error("python/worker.py is missing.");
-    });
-
-    const child = trackChild(spawn(PYTHON, ["-u", WORKER_SCRIPT], {
-      cwd: __dirname,
-      env: {
-        ...process.env,
-        PYTHONUNBUFFERED: "1",
-        HF_HOME,
-        HF_XET_HIGH_PERFORMANCE: "1",
-      },
-      stdio: ["pipe", "pipe", "pipe"],
-    }));
-    this.proc = child;
-    this.alive = true;
-
-    const rl = readline.createInterface({ input: child.stdout });
-    rl.on("line", (line) => this._onLine(line));
-    child.stderr.on("data", (chunk) => {
-      const text = chunk.toString();
-      process.stderr.write(text.startsWith("[mlx-worker]") ? text : `[mlx] ${text}`);
-    });
-    child.on("error", (error) => {
-      this.lastError = error.message;
-      this._failAll(error);
-    });
-    child.on("close", (code) => {
-      if (this.proc !== child) return;
-      this.alive = false;
-      this.ready = false;
-      this.proc = null;
-      resetModelState();
-      broadcastModels();
-      const error = new Error(this.lastError || `MLX worker exited ${code ?? "early"}`);
-      this._failAll(error);
-      this.starting = null;
-    });
-
-    await Promise.race([
-      this.request({ op: "ping" }),
-      new Promise((_, reject) => {
-        setTimeout(() => reject(new Error("MLX worker did not become ready.")), 120_000);
-      }),
-    ]).catch((error) => {
-      this.lastError = error.message;
-      throw error;
-    });
-
-    this.ready = true;
-    this.starting = null;
-    return this;
-  }
-
-  stop() {
-    clearTimeout(this.restartTimer);
-    if (!this.proc) return;
-    const child = this.proc;
-    this.proc = null;
-    this.alive = false;
-    this.ready = false;
-    child.kill("SIGTERM");
-  }
-
-  _onLine(line) {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let event;
-    try {
-      event = JSON.parse(trimmed);
-    } catch {
-      return;
-    }
-    if (event.type === "ready") {
-      this.ready = true;
-      resetModelState();
-      return;
-    }
-    if (event.type === "model") applyModelEvent(event);
-    const pending = this.pending.get(event.id);
-    if (!pending) return;
-    pending.onEvent(event);
-    if (event.type === "done" || event.type === "error") {
-      this.pending.delete(event.id);
-      if (event.type === "error") pending.reject(new Error(event.error || "MLX worker error"));
-      else pending.resolve(event);
-    }
-  }
-
-  _failAll(error) {
-    for (const pending of this.pending.values()) pending.reject(error);
-    this.pending.clear();
-  }
-
-  async ensure() {
-    if (this.ready && this.alive) return;
-    await this.start();
-  }
-
-  request(payload, onEvent = () => {}) {
-    return new Promise((resolve, reject) => {
-      if (!this.proc?.stdin.writable) {
-        reject(new Error("MLX worker is not running."));
-        return;
-      }
-      const id = payload.id ?? randomUUID();
-      this.pending.set(id, { resolve, reject, onEvent });
-      this.proc.stdin.write(`${JSON.stringify({ ...payload, id })}\n`);
-    });
-  }
-}
-
-const worker = new MlxWorker();
 
 async function imageSize(filePath) {
   const { stdout } = await runCommand("sips", ["-g", "pixelWidth", "-g", "pixelHeight", filePath]);
@@ -1617,6 +1588,8 @@ async function runKleinGenerate(job) {
     aspect,
     width,
     height,
+    cropWidth,
+    cropHeight,
     seed,
     filename,
     outputPath,
@@ -1651,7 +1624,7 @@ async function runKleinGenerate(job) {
   } else {
     prompt = combinePrompt(expanded.subject, expanded.style);
   }
-  if (!prompt) throw new Error("Add a subject or style first.");
+  if (!prompt) throw Object.assign(new Error("Add a subject or style first."), { permanent: true });
   if (initPath) {
     console.log(`[klein enlarge] style brief → ${enlargeStyle || "(none)"}`);
     console.log(`[klein enlarge] prompt → ${prompt}`);
@@ -1659,7 +1632,7 @@ async function runKleinGenerate(job) {
     console.log(`[klein generate] tokens → ${prompt}`);
   }
   if (!(await refreshKleinAvailability())) {
-    throw new Error(`${MODEL} is not downloaded.`);
+    throw Object.assign(new Error(`${MODEL} is not downloaded.`), { permanent: true });
   }
   send({ type: "status", message: initPath ? "Enlarging with Draw Things" : "Generating with Draw Things" });
   await releaseLocalModelsForGenerate();
@@ -1686,19 +1659,19 @@ async function runKleinGenerate(job) {
         String(width),
         "--height",
         String(height),
-        ...(initPath
-          ? ["--image", initResizedPath, "--strength", String(strength)]
-          : [
-              "--steps",
-              String(steps),
-              "--seed",
-              String(seed),
-              "--config-json",
-              JSON.stringify({ sampler: sampler.id }),
-            ]),
+        ...(await localFlag()),
+        ...(initPath ? ["--image", initResizedPath, "--strength", String(strength)] : []),
+        "--steps",
+        String(initPath ? ENLARGE_STEPS : steps),
+        "--seed",
+        String(seed),
+        "--config-json",
+        JSON.stringify({ sampler: sampler.id }),
       ],
       outputPath,
       previewPath,
+      width,
+      height,
       logDetails: {
         mode: initPath ? "enlarge" : "generate",
         model: MODEL,
@@ -1709,7 +1682,8 @@ async function runKleinGenerate(job) {
         subject: initPath ? enlargeSubject : expanded.subject,
         strength: initPath ? strength : null,
         imageInput: initPath ? initResizedPath : null,
-        steps: initPath ? 4 : steps,
+        steps: initPath ? ENLARGE_STEPS : steps,
+        sampler: sampler.id,
         seed,
         output: outputPath,
       },
@@ -1730,13 +1704,17 @@ async function runKleinGenerate(job) {
       signal: abort.signal,
     });
     if (abort.signal.aborted || job.cancelled) throw cancelledError();
-    const actualSize = await imageSize(outputPath).catch(() => ({ width, height }));
+    if (cropWidth && cropHeight) await cropToSize(outputPath, cropWidth, cropHeight);
+    const actualSize = await imageSize(outputPath).catch(() => ({
+      width: cropWidth || width,
+      height: cropHeight || height,
+    }));
     const entry = {
       filename,
       subject: initPath ? enlargeSubject : (expanded.subject || ""),
       style: initPath ? enlargeStyle : (expanded.style || ""),
       seed,
-      steps: initPath ? 4 : steps,
+      steps: initPath ? ENLARGE_STEPS : steps,
       sampler: sampler.id,
       aspect,
       createdAt: new Date().toISOString(),
@@ -1748,6 +1726,7 @@ async function runKleinGenerate(job) {
       source: initPath ? path.basename(initPath) : source ? path.basename(String(source)) : null,
     };
     await saveImageMetadata(entry);
+    broadcastLibrary();
     setKleinState({ loaded: true, action: "idle", percent: 100, message: "Draw Things" });
     console.log(`[klein generate] wrote ${filename} ${width}x${height}`);
     // If this is a normal generate (non-enlarge) with no description, describe it in the background.
@@ -1868,7 +1847,7 @@ async function generateActionIcon(action, { replace = false } = {}) {
     await fs.writeFile(promptPath, actionIconPrompt(action));
     setKleinState({ loaded: true, action: "load", percent: 4, message: "Action thumbnail" });
     try {
-      await runCommand("draw-things-cli", [
+      await runCommand(DRAWTHINGS_CLI, [
         "generate",
         "--model",
         MODEL,
@@ -1882,6 +1861,7 @@ async function generateActionIcon(action, { replace = false } = {}) {
         "128",
         "--height",
         "128",
+        ...(await localFlag()),
         "--output",
         temporary,
         "--disable-preview",
@@ -1937,7 +1917,23 @@ async function imageActions() {
   return { builtins, custom };
 }
 
-async function enqueueStudioJob(req, res, { rewrite = null, action = "generate" } = {}) {
+async function enqueueStudioJob(req, res, options = {}) {
+  try {
+    await enqueueStudioJobUnsafe(req, res, options);
+  } catch (error) {
+    console.error(`[klein] could not queue job: ${publicError(error)}`);
+    if (!res.headersSent) {
+      res.status(500).json({ error: publicError(error) });
+    } else if (!res.writableEnded) {
+      res.write(`data: ${JSON.stringify({ type: "error", error: publicError(error) })}\n\n`);
+      res.end();
+    }
+  }
+}
+
+const ASPECT_PATTERN = /^\d{1,5}[:x]\d{1,5}$/;
+
+async function enqueueStudioJobUnsafe(req, res, { rewrite = null, action = "generate" } = {}) {
   req.setTimeout(0);
   const rewriteAction = rewrite?.action ? String(rewrite.action) : "";
   if (rewriteAction && !REWRITE_ACTIONS[rewriteAction]) {
@@ -1953,6 +1949,10 @@ async function enqueueStudioJob(req, res, { rewrite = null, action = "generate" 
     const manifest = await readManifest();
     const sourceMeta = manifest.find((item) => item.filename === path.basename(initPath));
     if (sourceMeta?.aspect) aspect = sourceMeta.aspect;
+  }
+  if (!ASPECT_PATTERN.test(aspect)) {
+    res.status(400).json({ error: "Unknown aspect ratio." });
+    return;
   }
   const enlargePrompt = initPath ? req.body?.enlargePrompt : undefined;
   if (enlargePrompt !== undefined && (typeof enlargePrompt !== "string" || !enlargePrompt.trim())) {
@@ -1983,13 +1983,21 @@ async function enqueueStudioJob(req, res, { rewrite = null, action = "generate" 
     : null;
   let width;
   let height;
+  let cropWidth = null;
+  let cropHeight = null;
   if (initPath) {
     const original = await imageSize(initPath);
     const sized = sizeForLongSide(original.width, original.height, ENLARGE_LONG_SIDE);
     width = sized.width;
     height = sized.height;
   } else {
-    ({ width, height } = sizeForRatio(ratio));
+    const sized = sizeForRatio(ratio);
+    width = sized.generateWidth;
+    height = sized.generateHeight;
+    if (sized.width !== width || sized.height !== height) {
+      cropWidth = sized.width;
+      cropHeight = sized.height;
+    }
   }
   const seed = Math.floor(Math.random() * 2 ** 31);
   const filename = `${timestamp()}-${aspect.replace(":", "x")}-${seed}.png`;
@@ -2022,6 +2030,8 @@ async function enqueueStudioJob(req, res, { rewrite = null, action = "generate" 
     aspect,
     width,
     height,
+    cropWidth,
+    cropHeight,
     seed,
     filename,
     outputPath,
@@ -2139,7 +2149,7 @@ app.get("/api/health", async (_req, res) => {
   res.json({
     ok: true,
     drawThings: true,
-    mlx: worker.ready,
+    mlx: false,
     model: MODEL,
     describeModel: FAL_DESCRIBE_MODEL,
     textModel: TEXT_MODEL_ID,
@@ -2189,16 +2199,19 @@ app.post("/api/debug-log", async (req, res) => {
 app.put("/api/canvas", async (req, res) => {
   try {
     await ensureDirs();
-    const current = await readCanvas();
-    const viewport = req.body?.viewport && typeof req.body.viewport === "object"
-      ? req.body.viewport
-      : current.viewport;
-    const positions =
-      req.body?.positions && typeof req.body.positions === "object"
-        ? req.body.positions
-        : current.positions;
-    const next = { viewport, positions };
-    await writeCanvas(next);
+    const next = await enqueueCanvas(async () => {
+      const current = await readCanvas();
+      const viewport = req.body?.viewport && typeof req.body.viewport === "object"
+        ? req.body.viewport
+        : current.viewport;
+      const positions =
+        req.body?.positions && typeof req.body.positions === "object"
+          ? req.body.positions
+          : current.positions;
+      const updated = { viewport, positions };
+      await writeCanvas(updated);
+      return updated;
+    });
     res.json(next);
   } catch (error) {
     res.status(500).json({ error: publicError(error) });
@@ -2225,11 +2238,13 @@ app.delete("/api/images/:filename", async (req, res) => {
       const manifest = (await readManifest()).filter((entry) => entry.filename !== filename);
       await writeManifest(manifest);
     });
-    const canvas = await readCanvas();
-    if (canvas.positions[filename]) {
-      delete canvas.positions[filename];
-      await writeCanvas(canvas);
-    }
+    await enqueueCanvas(async () => {
+      const canvas = await readCanvas();
+      if (canvas.positions[filename]) {
+        delete canvas.positions[filename];
+        await writeCanvas(canvas);
+      }
+    });
     broadcastLibrary();
     res.json({ ok: true, filename });
   } catch (error) {
@@ -2265,14 +2280,8 @@ app.post("/api/models/unload", async (req, res) => {
   }
   try {
     if (which === "all") await textLlm.unload();
-    if (worker.alive) {
-      const result = await worker.request({ op: "unload", model: which });
-      applyModelEvent(result);
-      if (which === "all") worker.stop();
-    } else {
-      resetModelState();
-      broadcastModels();
-    }
+    resetModelState();
+    broadcastModels();
     await refreshKleinAvailability();
     res.json(publicModelState());
   } catch (error) {
@@ -2313,6 +2322,7 @@ app.post("/api/import", async (req, res) => {
     const size = await imageSize(filePath);
     const entry = { filename: unique, createdAt: new Date().toISOString(), ...size };
     await saveImageMetadata(entry);
+    broadcastLibrary();
     res.json({ image: imageResponse(entry) });
     ensureImageDescription(unique, filePath).catch((err) => {
       console.warn(`[klein import] background describe failed for ${unique}: ${err.message || err}`);
@@ -2482,7 +2492,9 @@ async function waitUntilStable(filePath) {
 
 let watchTimer = null;
 function queueLibraryRefresh(filename) {
-  if (filename && !isWatchedImage(filename) && !ignoredWatchFiles.has(filename)) return;
+  // manifest.json / canvas.json writes used to slip through here, so every pan
+  // or drag made every tab refetch the whole library.
+  if (filename && !isWatchedImage(filename)) return;
   clearTimeout(watchTimer);
   watchTimer = setTimeout(async () => {
     if (isWatchedImage(filename)) {
@@ -2523,9 +2535,9 @@ const canvasBuild = await esbuild.context({
 await canvasBuild.rebuild();
 await canvasBuild.watch();
 
-const server = app.listen(PORT, () => {
-  console.log(`Klein local studio: http://127.0.0.1:${PORT}`);
-  console.log(`Draw Things generate: ${MODEL}`);
+const server = app.listen(PORT, HOST, () => {
+  console.log(`Klein local studio: http://${HOST}:${PORT}`);
+  console.log(`Draw Things generate: ${MODEL} via ${DRAWTHINGS_CLI}`);
   console.log(`Local text actions: ${TEXT_MODEL_ID}`);
   console.log(`fal describe: ${FAL_DESCRIBE_MODEL}`);
   console.log(`Watching ${GENERATED_DIR}`);
@@ -2558,7 +2570,6 @@ function shutdown(signal = "signal") {
   } catch {
     // Watcher may already be closed.
   }
-  worker.stop();
   textLlm.unload().catch(() => {});
   canvasBuild.dispose().catch(() => {});
   try {
@@ -2570,5 +2581,10 @@ function shutdown(signal = "signal") {
   setTimeout(() => process.exit(0), 300).unref();
 }
 
+process.on("unhandledRejection", (reason) => {
+  // Log instead of letting Node exit the whole studio on one bad request.
+  console.error(`[klein] unhandled rejection: ${publicError(reason)}`);
+  if (reason?.stack) console.error(reason.stack);
+});
 process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));

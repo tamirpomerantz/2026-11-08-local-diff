@@ -1048,6 +1048,111 @@ async function runImageAction(action) {
   }
 }
 
+// Action icons are rendered on slightly different grays (and some on a gradient).
+// Re-light each one so its background lands exactly on the tile's #AAA:
+// fit a plane to the border pixels per channel, scale every pixel by
+// 170 / background, then snap what's left of the background to #AAA.
+const ICON_BG = 170;
+const toneMatchedIcons = new Map();
+
+function fitBackgroundPlane(data, width, height, channel) {
+  const band = 4;
+  let samples = [];
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      if (x >= band && y >= band && x < width - band && y < height - band) continue;
+      samples.push([x / width, y / height, data[(y * width + x) * 4 + channel]]);
+    }
+  }
+  let plane = [ICON_BG, 0, 0];
+  for (let pass = 0; pass < 3; pass += 1) {
+    // Least squares for v = a + b*x + c*y.
+    let n = 0, sx = 0, sy = 0, sv = 0, sxx = 0, syy = 0, sxy = 0, sxv = 0, syv = 0;
+    for (const [x, y, v] of samples) {
+      n += 1; sx += x; sy += y; sv += v;
+      sxx += x * x; syy += y * y; sxy += x * y; sxv += x * v; syv += y * v;
+    }
+    if (n < 16) break;
+    const m = [
+      [n, sx, sy, sv],
+      [sx, sxx, sxy, sxv],
+      [sy, sxy, syy, syv],
+    ];
+    for (let i = 0; i < 3; i += 1) {
+      const pivot = m[i][i] || 1e-9;
+      for (let j = i; j < 4; j += 1) m[i][j] /= pivot;
+      for (let k = 0; k < 3; k += 1) {
+        if (k === i) continue;
+        const factor = m[k][i];
+        for (let j = i; j < 4; j += 1) m[k][j] -= factor * m[i][j];
+      }
+    }
+    plane = [m[0][3], m[1][3], m[2][3]];
+    // Drop border pixels that belong to the subject (shadows, feet) and refit.
+    const kept = samples.filter(([x, y, v]) => Math.abs(v - (plane[0] + plane[1] * x + plane[2] * y)) < 10);
+    if (kept.length === samples.length || kept.length < 16) break;
+    samples = kept;
+  }
+  return plane;
+}
+
+function toneMatchIcon(source) {
+  const width = source.naturalWidth;
+  const height = source.naturalHeight;
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  context.drawImage(source, 0, 0);
+  const pixels = context.getImageData(0, 0, width, height);
+  const { data } = pixels;
+  const planes = [0, 1, 2].map((channel) => fitBackgroundPlane(data, width, height, channel));
+  for (let y = 0; y < height; y += 1) {
+    for (let x = 0; x < width; x += 1) {
+      const i = (y * width + x) * 4;
+      let distance = 0;
+      for (let c = 0; c < 3; c += 1) {
+        const [a, b, cy] = planes[c];
+        const background = Math.max(8, a + (b * x) / width + (cy * y) / height);
+        const value = Math.min(255, (data[i + c] * ICON_BG) / background);
+        data[i + c] = value;
+        distance = Math.max(distance, Math.abs(value - ICON_BG));
+      }
+      // Pull the remaining background noise onto exactly #AAA.
+      if (distance < 9) {
+        const t = distance < 3 ? 1 : (9 - distance) / 6;
+        for (let c = 0; c < 3; c += 1) data[i + c] += (ICON_BG - data[i + c]) * t;
+      }
+    }
+  }
+  context.putImageData(pixels, 0, 0);
+  return canvas.toDataURL("image/png");
+}
+
+function loadToneMatchedIcon(url, cacheKey) {
+  if (!toneMatchedIcons.has(cacheKey)) {
+    toneMatchedIcons.set(
+      cacheKey,
+      new Promise((resolve, reject) => {
+        const source = new Image();
+        source.onload = () => {
+          try {
+            resolve(toneMatchIcon(source));
+          } catch (error) {
+            reject(error);
+          }
+        };
+        source.onerror = () => reject(new Error(`Could not load ${url}`));
+        source.src = url;
+      }).catch((error) => {
+        toneMatchedIcons.delete(cacheKey);
+        throw error;
+      }),
+    );
+  }
+  return toneMatchedIcons.get(cacheKey);
+}
+
 function actionDockButton(action) {
   const button = document.createElement("button");
   button.type = "button";
@@ -1060,7 +1165,16 @@ function actionDockButton(action) {
   image.width = 128;
   image.height = 128;
   image.draggable = false;
-  if (action.custom || action.iconReady) image.src = `${action.icon}?v=${Date.now()}`;
+  if (action.custom || action.iconReady) {
+    const iconUrl = `${action.icon}?v=${action.createdAt || ""}`;
+    loadToneMatchedIcon(iconUrl, iconUrl)
+      .then((dataUrl) => {
+        image.src = dataUrl;
+      })
+      .catch(() => {
+        image.src = iconUrl;
+      });
+  }
   const fallback = lucideIcon(
     action.custom ? "wand-sparkles" : ACTION_FALLBACK_BY_ID[action.id] || "image",
   );
@@ -1235,11 +1349,66 @@ function selectImage(image, { restore = false } = {}) {
   updateActionButtons();
 }
 
+// Visual aspect picker: one thumbnail per ratio, drawn at its true proportion.
+const RATIO_THUMB_MAX = 18;
+
+function buildRatioPicker(ratios) {
+  ratioSelect.replaceChildren();
+  for (const ratio of ratios) {
+    const [w, h] = ratio.id.split(":").map(Number);
+    const scale = RATIO_THUMB_MAX / Math.max(w, h);
+    const option = document.createElement("button");
+    option.type = "button";
+    option.className = "ratio-option";
+    option.dataset.ratio = ratio.id;
+    option.setAttribute("role", "radio");
+    option.setAttribute("aria-checked", "false");
+    option.setAttribute("aria-label", `${ratio.id} (${ratio.width}×${ratio.height})`);
+    option.title = `${ratio.id} · ${ratio.width}×${ratio.height}`;
+    const thumb = document.createElement("span");
+    thumb.className = "ratio-thumb";
+    const thumbHeight = Math.round(h * scale);
+    thumb.style.width = `${Math.round(w * scale)}px`;
+    thumb.style.height = `${thumbHeight}px`;
+    // Center every shape in the same square so the labels line up.
+    thumb.style.marginBlock = `${(RATIO_THUMB_MAX - thumbHeight) / 2}px`;
+    const label = document.createElement("span");
+    label.className = "ratio-name";
+    label.textContent = ratio.id;
+    option.append(thumb, label);
+    option.addEventListener("click", () => {
+      setSlotAspect(slots[0], ratio.id);
+      option.focus();
+    });
+    ratioSelect.append(option);
+  }
+  ratioSelect.addEventListener("keydown", (event) => {
+    const step = { ArrowRight: 1, ArrowDown: 1, ArrowLeft: -1, ArrowUp: -1 }[event.key];
+    if (!step) return;
+    const options = [...ratioSelect.querySelectorAll(".ratio-option:not(:disabled)")];
+    if (!options.length) return;
+    event.preventDefault();
+    const current = options.findIndex((el) => el.getAttribute("aria-checked") === "true");
+    const next = options[(current + step + options.length) % options.length];
+    next.click();
+  });
+}
+
+function renderRatioPicker(slot) {
+  const enabled = Boolean(slot) && isPending(slot);
+  ratioSelect.classList.toggle("is-disabled", !enabled);
+  for (const option of ratioSelect.querySelectorAll(".ratio-option")) {
+    const checked = Boolean(slot) && option.dataset.ratio === slot.aspect;
+    option.disabled = !enabled;
+    option.setAttribute("aria-checked", String(checked));
+    option.tabIndex = checked ? 0 : -1;
+  }
+}
+
 function renderSlots() {
   generateBtn.disabled = false;
   const slot = slots[0];
-  ratioSelect.disabled = !slot || !isPending(slot);
-  if (slot) ratioSelect.value = slot.aspect;
+  renderRatioPicker(slot);
 }
 
 let imagesFetchSeq = 0;
@@ -2441,7 +2610,7 @@ const boardPeek = attachEdgePeek({
     busy ||
     isDescribing() ||
     promptEls.includes(document.activeElement) ||
-    document.activeElement === ratioSelect ||
+    ratioSelect.contains(document.activeElement) ||
     !samplerMenuEl.hidden ||
     !imageMenuEl.hidden ||
     !promptEditEl.hidden,
@@ -2455,8 +2624,7 @@ for (const el of promptEls) {
 config = await fetch("/api/config").then((response) => response.json());
 if (config.model) models.klein.id = config.model;
 setSampler(config.defaultSampler);
-for (const { id } of config.ratios) ratioSelect.add(new Option(id, id));
-ratioSelect.addEventListener("change", () => setSlotAspect(slots[0], ratioSelect.value));
+buildRatioPicker(config.ratios);
 addSlot("1:1");
 renderDescribe();
 await checkHealth();

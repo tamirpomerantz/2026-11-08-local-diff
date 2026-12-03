@@ -35,6 +35,18 @@ export function ImageNode({ id, data, selected }) {
                     : "Generating…"}
               </span>
             </div>
+            <div
+              className={`canvas-image-progress${progress?.total ? "" : " is-indeterminate"}`}
+              aria-hidden="true"
+            >
+              <span
+                style={
+                  progress?.total
+                    ? { width: `${Math.max(6, Math.min(100, (progress.step / progress.total) * 100))}%` }
+                    : undefined
+                }
+              />
+            </div>
           </div>
         )}
         {exiting ? null : (

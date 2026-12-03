@@ -266,6 +266,7 @@ export function ImageCanvas() {
   const layoutRef = useRef({ viewport: DEFAULT_VIEWPORT, positions: {} });
   const batchRef = useRef(null);
   const saveTimerRef = useRef(null);
+  const pendingSaveRef = useRef(null);
   const hydratedRef = useRef(false);
   const describeDropOriginRef = useRef(null);
   const dragSessionRef = useRef({ mode: null, ids: [] });
@@ -289,10 +290,20 @@ export function ImageCanvas() {
 
   const persistLayout = useCallback((immediate = false) => {
     const write = () => {
+      pendingSaveRef.current = null;
       const positions = {};
       for (const node of nodesRef.current) {
         if (node.data?.generating || String(node.id).startsWith("gen:")) continue;
         positions[node.id] = { x: node.position.x, y: node.position.y };
+      }
+      // Never replace a saved layout with an empty one (e.g. before hydration
+      // has rendered, or after a failed /api/images load).
+      if (
+        !Object.keys(positions).length &&
+        Object.keys(layoutRef.current?.positions ?? {}).length
+      ) {
+        kleinLog("canvas", "save-skip-empty", {});
+        return;
       }
       const payload = {
         viewport: viewportRef.current,
@@ -307,11 +318,22 @@ export function ImageCanvas() {
     };
     clearTimeout(saveTimerRef.current);
     if (immediate) {
-      write();
+      // Callers save right after setNodes(), but nodesRef only updates on the
+      // next render. Wait for that commit (the effect below) so we don't save
+      // the previous node list; the timer covers the case where nodes didn't change.
+      pendingSaveRef.current = write;
+      saveTimerRef.current = setTimeout(write, 250);
       return;
     }
     saveTimerRef.current = setTimeout(write, 400);
   }, []);
+
+  useEffect(() => {
+    const write = pendingSaveRef.current;
+    if (!write) return;
+    clearTimeout(saveTimerRef.current);
+    write();
+  }, [nodes]);
 
   const visibleCenter = useCallback(() => {
     const rect = paneRef.current?.getBoundingClientRect();

@@ -1,7 +1,15 @@
 {
   "name": "klein-local",
+  "version": "0.1.0",
+  "description": "Local image studio for FLUX.2 Klein 4B on macOS: pan-and-zoom canvas, Draw Things generation, local prompt rewrites.",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "os": [
+    "darwin"
+  ],
   "scripts": {
     "start": "node server.js",
     "dev": "node --watch server.js",

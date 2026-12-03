@@ -4,7 +4,7 @@ export function createJobQueue({
   unloadText,
   onIdle,
   log = console.log,
-  generateRetries = 3,
+  generateRetries = 1,
 } = {}) {
   const pending = [];
   const textWaiters = [];
@@ -119,7 +119,8 @@ export function createJobQueue({
           } catch (error) {
             const failures = (gen.generateFailures ?? 0) + 1;
             gen.generateFailures = failures;
-            if (!gen.cancelled && !error?.cancelled && failures <= generateRetries) {
+            // Missing model, empty prompt, etc. fail the same way every time: don't retry.
+            if (!gen.cancelled && !error?.cancelled && !error?.permanent && failures <= generateRetries) {
               try {
                 gen.send?.({
                   type: "status",
