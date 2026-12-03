@@ -14,3 +14,4 @@ klein-debug.log
 .claude/settings.local.json
 npm-debug.log*
 __pycache__
+todo.txt

@@ -1,3 +1,0 @@
-1 - instaed of drawthing cli move to a bundle using draw-things-community and make a standalone app
-3 - shift the original promt a bit - find similar words to describe the same thing
-8 - random noun dictonary

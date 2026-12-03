@@ -181,3 +181,7 @@ All optional; see `.env.example`.
 | `my-icons/` | Built-in action icons |
 | `models/` | Downloaded GGUF (gitignored) |
 | `generated/` | Your library: images, `manifest.json` (prompts) and `canvas.json` (layout). Gitignored |
+
+## License
+
+[MIT](LICENSE). Klein Local calls `draw-things-cli` as a separate program; Draw Things, FLUX.2 Klein and Qwen have their own licenses.
